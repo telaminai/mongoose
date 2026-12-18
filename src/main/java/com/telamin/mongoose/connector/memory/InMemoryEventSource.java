@@ -7,6 +7,7 @@ package com.telamin.mongoose.connector.memory;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.mongoose.dispatch.EventToQueuePublisher;
+import com.telamin.mongoose.dispatch.PoolReferences;
 import com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService;
 import lombok.Getter;
 import lombok.Setter;
@@ -26,6 +27,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceService<T> {
 
     private final ConcurrentLinkedQueue<T> pending = new ConcurrentLinkedQueue<>();
+    // Agent-owned. The mapper may have consumed the original and returned a different borrow.
+    private EventToQueuePublisher<T>.PendingPublication startupHead;
+    private boolean draining;
+    private volatile boolean closed;
     private final AtomicBoolean startComplete = new AtomicBoolean(false);
 
     @Getter
@@ -107,8 +112,11 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         if (item == null) {
             return;
         }
+        if (closed) throw new IllegalStateException("Source closed");
         accepted.incrementAndGet();
         pending.offer(item);
+        // Close may have drained the queue between the check and the offer.
+        if (closed) discardPending();
     }
 
     /**
@@ -116,6 +124,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      */
     public void publishNow(T item) {
         if (item == null) return;
+        if (closed) throw new IllegalStateException("Source closed");
         accepted.incrementAndGet();
         try {
             if (publishToQueue) {
@@ -130,21 +139,75 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     @Override
     public int doWork() throws Exception {
+        // A mapper or reset callback can re-enter this agent on the same thread.
+        if (draining || closed) return 0;
+        draining = true;
+        try {
+            return drainPending();
+        } finally {
+            draining = false;
+        }
+    }
+
+    private int drainPending() {
         int count = 0;
+        if (startupHead != null) {
+            if (!publishToQueue) return 0;
+            var head = startupHead;
+            startupHead = null;
+            head.publish();
+            published.incrementAndGet();
+            count++;
+        }
         T item;
         while ((item = pending.poll()) != null) {
-            try {
-                if (publishToQueue) {
-                    output.publish(item);
-                } else {
-                    output.publishOrCache(item);
+            if (publishToQueue) {
+                output.publish(item);
+            } else {
+                startupHead = output.publishOrCacheQueued(item);
+                if (startupHead != null) {
+                    if (closed) discardHead();
+                    break;
                 }
-            } finally {
-                published.incrementAndGet();
             }
+            published.incrementAndGet();
             count++;
         }
         return count;
+    }
+
+    @Override
+    public void onClose() {
+        closed = true;
+        try {
+            discardHead();
+        } finally {
+            discardPending();
+        }
+    }
+
+    private void discardHead() {
+        if (startupHead != null) {
+            var head = startupHead;
+            startupHead = null;
+            head.close();
+        }
+    }
+
+    private void discardPending() {
+        T item;
+        while ((item = pending.poll()) != null) {
+            try {
+                var tracker = PoolReferences.trackerOf(item);
+                if (tracker != null) tracker.releaseReference();
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable failure) {
+                com.telamin.mongoose.service.error.ErrorReporting.report(
+                        "InMemoryEventSource:" + getName(), "Failed to release discarded input", failure,
+                        com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+            }
+        }
     }
 
     @Override

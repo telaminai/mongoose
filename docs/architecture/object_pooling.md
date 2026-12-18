@@ -1,170 +1,238 @@
 # Object pooling architecture
 
+A pool limits the number of reusable objects, not how long a caller can wait or how much memory a feed can retain.
+Each borrow starts with one reference. Keep it local and release it, or transfer it to the publisher. A handler
+may still be reading the message after the sender returns.
 
-This document describes how the Mongoose Server object pool works under the hood. It is intended for developers who need
-a deeper understanding of reference counting, pooling queues, partitions, and integration points with the runtime.
+For working examples, see [How to publish pooled events](../example/how-to/how-to-object-pool.md).
+The behaviour below describes the built-in registry (`Pools.SHARED`) and `EventToQueuePublisher`.
+If you supply your own pool or registry, check support for the new operations first. Interface defaults
+can throw `UnsupportedOperationException` or return empty settings.
 
+## Choose an acquisition policy
 
-- PoolAware: marker interface implemented by pooled objects. Implementations must expose a PoolTracker via getPoolTracker(). The framework manages lifecycle; event authors do not need to use try-with-resources.
+| Call | Can run the factory? | If no object is available |
+| --- | --- | --- |
+| `tryAcquire()` | No | One probe of existing stock; returns `null` on a miss. Use on an agent. |
+| `tryAcquireOrCreate()` | Yes | Returns `null` if it cannot borrow or create. The factory itself can stall or throw. |
+| `acquire(timeout, unit)` | No | Waits within the supplied budget, then throws `PoolExhaustedException`. |
+| `acquire()` | Yes | Spins and yields without a deadline. Never returns `null`; interruption does not cancel the wait. |
 
-- PoolTracker: manages reference counting for a pooled object and coordinates return to the originating pool.
-    - acquireReference(): increment the reference count.
-    - releaseReference(): decrement the reference count; the release that takes it to zero returns the object to its pool. The count never goes negative: a release with no reference held, while the object is out of the pool, throws IllegalStateException; a late release after the return is a no-op.
-    - returnToPool(): compatibility no-op. The last release owns the return; this optional legacy call never changes a later borrower's ownership.
-- ObjectPool<T extends PoolAware>: creates and recycles instances of T. When an instance is acquired, its PoolTracker is initialised with the originating pool and the reset hook, and ref count is set. When returned, an optional reset hook is invoked and the instance is placed on the pool’s free list.
-- ObjectPools: a shared registry mapping a class to a single ObjectPool instance. Provides convenient getOrCreate overloads to configure capacity and partitions.
+A new pool starts empty. Even a long timed wait cannot populate it. Call `prefill(n)` off the agent thread
+to create up to **n additional objects**, spares first. `replenish()` tries to fill all unused capacity,
+including spent spares and retired objects' slots. Both return the number created. Schedule this work yourself.
 
-## Diagram of object pooling flow 
+A zero timeout makes one non-creating attempt; a negative timeout is invalid. An observed interrupt takes
+priority over timeout, sets `PoolExhaustedException.interrupted()` to `true` and leaves the thread interrupted.
+The budget limits waiting for supply, not scheduling or scan time. Do not wait on a thread needed to return
+an object. Pool exhaustion is separate from [subscriber overload](../guide/overload-configuration.md).
 
-```mermaid
-flowchart TB
-  subgraph Publisher[Event feed]
-    EV[Manually acquires<br>pooled msg]
-  end
+### How a probe finds an object
 
-  subgraph Server[Handler processor agent]
-    direction LR
-    Q[(SPSC Queue)]
-    DISP[Event handler dispatcher]
-    HND[Handler<br>Process msg in event cycle]
-  end
+The pool reserves capacity before calling the factory. Live objects plus creations in progress cannot exceed
+capacity. A slot holds the free object's tracker; an atomic claim of the slot takes it out of circulation.
+When capacity allows eight slots per partition, the first eight slots of each partition form a directly
+probed stripe. A borrower starts at a rotating position in its thread's home stripe. The cursor only
+chooses where to look: it never grants ownership. Returning one of these objects publishes its slot
+without also updating a shared free counter or queue. The same stamped tracker checks apply to all slots.
 
-  POOL[[ObjectPoolsRegistry]]
+Hints hold slot numbers, never payloads. A return publishes the slot before recording its hint.
+For slots outside the direct stripes:
 
-  EV -- acquire pooled msg --> POOL
-  DISP -- auto release pooled msg --> POOL
-  EV -- publish --> Q
-  Q --> DISP --> HND
-```
+- With direct stripes and up to 256 slots per partition, each partition keeps a bounded history of
+  returned slot numbers. Slot number determines the partition. A borrower checks at most one history
+  window, even if a cursor wraps. Concurrent readers and writers can lose, duplicate or overwrite hints.
+- Smaller pools without direct stripes and pools above that limit use partitioned MPMC queues chosen
+  by object identity. A full queue can lose a hint without losing the object.
 
-## Capacity, partitions, and queues
+After a direct miss the borrower checks home hints. When all capacity is allocated, a history pool
+can also check up to seven neighbouring histories before scanning the remaining home stripe.
+Each history takes at most one window to check. With 2–256 partitions these history pools also
+remember the last direct return in each partition's cursor padding. If no history yielded a slot,
+the borrower tries at most one such hint per checked partition, including home. A stale hint adds
+a probe but cannot bypass the slot claim or tracker checks. This can favour a remote return over a local
+slot, even if the pool was just prefilled. Below capacity, a creating call checks for missed home
+history entries before allocating but can still create **before** checking other partitions.
+The lookahead does not limit the remaining search. Lost hints can still require a full slot scan;
+a miss is not proof of a leak. More partitions do not increase capacity. The history is not a
+delivery queue and does not guarantee FIFO reuse.
 
-- Capacity: the total number of instances that may be created for a given class. The pool will create on demand up to the configured capacity.
-- Partitions: the pool’s free list is partitioned to reduce cross-thread contention; each partition is a bounded, lock-free MPMC queue using org.agrona.concurrent.ManyToManyConcurrentArrayQueue.
-- Default partitions: by default, partitions ~= min(available processors, 8) rounded to a power of two. You can specify both capacity and partitions explicitly via ObjectPools.getOrCreate(type, factory, reset, capacity, partitions).
+## Registration and capacity
 
-### Free list
-- The pool maintains an array of MPMC queues (freePartitions). The current thread computes a home partition index and tries to poll/offer there first, then steals from others under pressure.
-- Offer never blocks permanently: if a partition is temporarily full, the pool rotates to the next partition to avoid stalls.
+The registry keeps one unnamed pool per class. `getOrCreate(name, type, config)` creates a separate pool
+per class and non-blank name. The first registration wins, including its factory and reset hook.
 
-## Lifecycle and reference counting
+- The unnamed defaults are capacity 256, no spares and a 30-second wait diagnostic interval. Default partitions
+  round the processor count (capped at eight) up to a power of two, then cap it at the largest power of two
+  that fits the capacity.
+- `PoolConfig` accepts capacity 1–16,777,215 and partitions 1–65,536. Partitions round **up** to a power of
+  two and must then fit capacity. Spares range from zero to capacity minus one. A zero diagnostic interval
+  disables long-wait notices, not counters; negative intervals are invalid.
+- Conflicts compare capacity, normalised partitions, spare count, diagnostic interval, reset **presence**
+  and `configId`, not callback identities. Change the ID when callback semantics change. By default the
+  registry warns once and keeps the original pool. A conflicting request with `strictRegistration=true`
+  or JVM property `-Dmongoose.pool.strictRegistration=true` throws `IllegalStateException`.
+- `effectiveSettings(type)` or `effectiveSettings(type, name)` returns an optional `PoolSettings` with
+  capacity, partitions, reset presence and configuration ID. Removing the matching registration closes that
+  pool: waiting and later acquisitions fail with `IllegalStateException`, free stock is retired and
+  outstanding borrows retire on return.
+  A new registration does not inherit them.
 
-- Acquire: pool.acquire() returns a pooled instance. Internally, if a free instance is available it is used; otherwise, the pool may create a new instance up to capacity. The instance’s tracker.init(...) sets refCount to 1 and clears the returned flag.
-- Additional references: any component that intends to hold a reference (e.g., a queue, cache, or consumer) must call acquireReference() and later releaseReference().
-- Origin release: no action is required by the sender. The reference acquire() handed out passes to the publisher on publish; the publisher holds it until every target queue holds its own reference, then releases it.
-- Returning to pool: the release that takes the count to zero returns the instance, exactly once per cycle. returnToPool() is retained as a safe no-op for legacy callers; it never attempts a second return, including after another thread has acquired the instance again.
-- Exhaustion: at capacity, acquire() waits (spin, then yield) until an instance is returned and never returns null. A leaked reference therefore shows as a publisher waiting in acquire() for good once the pool has run dry.
-- Reset: an optional reset hook is invoked just before an instance is placed on the free list, allowing the caller to clear state.
+### Size for simultaneous borrows
 
-## Integration with dispatch/pipeline
+Budget for **distinct** messages held by producers (including paused sends), queues, active callbacks and
+other owners. Add burst headroom and reserved spares. A fan-out to four queues costs four queue references
+but only one payload slot until the slowest reader finishes. Count an independent mapped output against
+its own pool. For example, 40 distinct queued or processing messages, two being prepared, six burst slots
+and two spares require capacity 50. Only 48 slots are borrowable, even before the spares are populated.
 
-- EventToQueuePublisher and caches: a published pooled item is cached as a String snapshot and the cache holds no reference. An item given to cache() is detached from the pool (via PoolTracker.removeFromPool), replaced by a fresh instance in the pool, and cached as-is; a detached item's references are not counted. For each queue write, a reference is acquired before the offer and released if the offer is abandoned.
-- Publisher: holds the origin reference until every queue has its reference, then releases it (telaminai/mongoose#54: released first, the first consumer to finish could recycle the item while it was still being offered to the next queue).
-- Consumers: EventQueueToEventProcessorAgent releases its queue's reference after the event has been dispatched to every processor on that queue, never before; the last release returns the event to its pool.
+## Ownership and reset
 
-## Threading model and safety
+The factory must return a fresh non-null object with its own stable `PoolTracker`. Extend `BasePoolAware`
+or implement `PoolAware.getPoolTracker()` as a non-blocking, allocation-free, side-effect-free field read.
+Never share a tracker between instances or replace it during reset.
 
-- Multi-producer/multi-consumer: the pool’s free list is MPMC with partitioning to reduce cache contention.
-- Reference counting is maintained via atomics in PoolTracker; it is safe under concurrent acquire/release/return operations.
-- Legacy return: returnToPool() is always a no-op; final return occurs when the last holder releases.
+1. Borrowing gives the caller one live reference. For local work, release it once with `releaseReference()`
+   or close an `AutoCloseablPoolAware` borrow. Plain `PoolAware` has no `close()`.
+2. On a normal publish the publisher takes the sender's reference. It retains one more per target **before**
+   offering, keeps it across offer retries and releases it if the offer is abandoned. It holds its own
+   reference through fan-out, even if an early consumer finishes immediately.
+3. Each accepting queue owns its reference until the agent finishes dispatch to all its processors or
+   discards the item during cleanup. Handlers read only. Copy values for later use, including asynchronous
+   callbacks, logging and persistence. Copy mutable contents, not just their enclosing object.
+4. The last release runs the optional reset hook once before reuse, on whichever thread released last.
+   Clear references, lengths and flags; keep reset fast, non-blocking and safe across concurrent objects.
+   A failed reset retires the object instead of exposing dirty state. Ordinary failures are counted and
+   logged at a limited rate; a `VirtualMachineError` propagates after retirement. Never retry release.
 
-## Configuration notes
+For a separate shared handoff, capture the tracker and its `stamp()` while owning the borrow. Store both
+outside the reusable object. Call `retain(stamp)` **before** handing it off, undo that retain on failed
+handoff and have the recipient `release(stamp)` once on success. Keep the original reference balanced too.
+A stale retain throws; a stale release returns `false` without decrementing a later borrow. A stamp identifies
+a borrow on one tracker, not a holder: it cannot catch a double release while another holder is still live.
+An exhausted stamp retires the instance rather than wrapping.
 
-- Default capacity is 256. Busy pipelines with multiple queues may benefit from 1024+, or higher for very high fan-out. Using powers of two is recommended.
-- Example configuration:
+Legacy `acquireReference()`, `releaseReference()` and `close()` cannot detect reuse through an old alias.
+`returnToPool()` does nothing for a bound tracker. Direct `ObjectPool.release` and `ObjectPool.removeFromPool`
+throw; use the tracker. Do not wrap a transfer in automatic close or an unconditional release.
+
+A paused `tryPublish` returns `false` and leaves the borrow with the source. A deadline refusal from
+`publish` consumes it, even though no queue accepted the item. See
+[Retry the right thing](../example/how-to/how-to-object-pool.md#3-retry-the-right-thing).
+
+## Mapping and replay
+
+The publisher follows one payload through `NamedFeedEvent.data()`, `BroadcastEvent`, `ReplayRecord`,
+`JournalledItem` and `PositionedItem`. It does not search arbitrary fields or collections. Never hide a
+borrow there. Keep wrapper chains shallow and acyclic. Envelope snapshots isolate readers from changes to
+the wrapper, not from writes to the shared payload.
+
+| Mapper result | Ownership |
+| --- | --- |
+| The input itself | The publisher continues with the original reference. |
+| `null` or an ordinary mapper exception | The publisher releases the input and skips delivery. Mapper failures are reported. |
+| Independent value or different pooled borrow | The publisher releases the input and takes the result. The mapper must clean up any borrow it never returns. |
+| Different envelope with the same tracker | Use `OwnershipTransferringMapper`. It transfers the existing reference without retaining or releasing it. An ordinary mapper's alias is rejected before transfer; the caller still owns the input. |
+
+For example, to wrap a live message for delivery with an `EventToQueuePublisher<Message>`:
 
 ```java
-ObjectPool<MyType> pool = Pools.SHARED.getOrCreate(
-    MyType.class,
-    MyType::new,
-    obj -> obj.reset(),
-    1024, // capacity
-    8     // partitions (power of two recommended)
-);
+publisher.setDataMapper((OwnershipTransferringMapper<Message, Object>)
+        message -> new NamedFeedEventImpl<Message>("prices", message));
 ```
 
-## Related source
+Use independent, unpooled data for `publishReplay`. A pooled payload, even nested in a recognised wrapper
+or already detached, causes `IllegalArgumentException` before any replay offer. No reference transfers:
+the caller must release any live borrow. A top-level `ReplayRecord` submitted for mapping is also checked.
+Encode journal data into independent bytes before returning from the codec. Never save a live event for replay.
 
-- [PoolAware]({{source_root}}/main/java/com/telamin/mongoose/service/pool/PoolAware.java)
-- [PoolTracker]({{source_root}}/main/java/com/telamin/mongoose/service/pool/impl/PoolTracker.java)
-- [ObjectPool]({{source_root}}/main/java/com/telamin/mongoose/service/pool/ObjectPool.java)
-- [ObjectPoolsRegistry]({{source_root}}/main/java/com/telamin/mongoose/service/pool/ObjectPoolsRegistry.java)
-- End-to-end example using a pooled EventSource: [PoolEventSourceServerExample.java]({{source_root}}/test/java/com/telamin/mongoose/example/objectpool/PoolEventSourceServerExample.java)
+### Custom event envelopes
 
+The exact `NamedFeedEventImpl` type supports a pooled payload on live dispatch. Its envelope is copied,
+including event time.
+**Custom implementations of `NamedFeedEvent` and subclasses of `NamedFeedEventImpl`, `BroadcastEvent`
+or `ReplayRecord` must implement `RetentionCopy` even for unpooled data.** This applies inside other
+envelopes and during synthetic replay. Neither the custom carrier nor its payload may be pooled.
+Each `copyForRetention()` call
+must return a fresh, independent instance of the same runtime class with the payload, metadata and custom
+fields preserved. Copies may themselves be copied per reader. Do not return `this`, mutate the original
+or rely on a base-class clone. Invalid custom envelopes are rejected, not flattened. For a rejected direct
+pooled input the caller still owns the borrow. Migrate to the exact standard envelope or copy to unpooled
+values before building a custom event.
 
-## Where object pooling interjects (sequence)
+## Event log and allocation costs
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Src as EventSource 
-    participant Pool as ObjectPool
-    participant Msg as Pooled object 
-    participant Pub as EventToQueuePublisher
-    participant Q as Queues/Cache
-    participant C as Consumers
+**Live publication** and **explicit caching** have different lifetimes:
 
-    note over Src: Manual: src acquires pooled object
-    Src->>Pool: acquire
-    Pool-->>Src: Msg tracker.init, refCount=1
+- With `setCacheEventLog(true)`, published items are logged before startup completes. Continuing afterwards
+  requires `setRetainEventLogAfterStart(true)`; this can grow without bound. To log a live pooled item,
+  the **whole mapped event** must implement `RetentionCopy` and return an independent, non-null, unpooled
+  value. A copier on a nested payload alone is insufficient. A missing, invalid or failing copy normally
+  produces a warning and skips that log entry; live dispatch continues. There is no automatic `toString()`
+  fallback. An ordinary unpooled value may be retained as-is, so keep it immutable.
+- With logging enabled, `cache(item)` instead tries to **detach** the mapped pooled item before numbering or
+  journalling. Pre-start `publishOrCache` and `tryPublish` also use the cache path. With logging disabled,
+  the cache path consumes and releases a live mapped borrow without retaining it.
+- `tracker.detach(stamp)` requires sole ownership. On an agent it needs a ready spare, which becomes regular
+  stock. Replenish off-thread. Elsewhere it may call the factory synchronously; a replacement failure does
+  **not** undo detachment. A detached object is permanently outside reference counting. Never release it.
+- A synchronous detach refusal (`false` from the tracker) makes `cache` throw `IllegalStateException`.
+  For the same borrow the caller keeps its reference. The publisher cleans up an independent mapped output
+  or an already accepted deferred submission instead. Do not infer ownership from an exception alone.
+- `InMemoryEventSource.offer` transfers ownership to the source. If a pre-start cache cannot detach the
+  mapped borrow, the agent holds it at the head without running the mapper again. Later offers wait behind
+  it. After startup the agent publishes it live, so it is not in the pre-start log. If pre-start history is
+  required, map to an independent unpooled value or supply enough spares and sole references. Closing the
+  agent releases the held borrow and queued inputs. An offer rejected after close leaves ownership with
+  the caller. `publishNow` also rejects after close; otherwise it bypasses that queue and follows the
+  synchronous rules above.
 
-    note over Src: Manual: mutate and publish
-    Src->>Pub: publish Msg
+Pooling reduces payload allocation. Creation, replacement, wrapper snapshots at mapping and per
+target, custom copies, log entries, positioning, journal encoding and diagnostics can allocate. Profile the
+configured path, including fan-out. Detached data and retained copies live outside the pool's capacity limit.
 
-    note over Pub,Q: Automatic: the publisher holds the reference acquire handed over
-    loop each target queue
-        Pub->>Msg: tracker.acquireReference (the queue's reference)
-        Pub->>Q: offer Msg
-        alt offer dropped (queue full past the spin bound)
-            Pub->>Msg: tracker.releaseReference (the queue's reference)
-        end
-    end
-    Pub->>Msg: tracker.releaseReference (the publisher's own, in a finally)
+## Exclusive service moves
 
-    note over Src: After publish the sender holds no reference<br> and must not touch the object again
+In a move, the sender transfers its one reference without an extra retain. If a handoff fails before
+transfer, the sender still owes cleanup. Never use a moved reference, even to check its stamp.
+`ServiceJobRing` is a separate bounded single-sender, single-writer channel, not publisher fan-out.
+Begin one batch with a positive increasing ID. Stage sole, unretained borrows with their stamps, using
+consecutive job ordinals from one. Once staged, stop accessing every alias. A rejected stage adds nothing;
+a successfully staged borrow cannot be staged twice.
 
-    note over C: Automatic: each queue's agent releases after dispatch to every processor
-    Q-->>C: deliver Msg
-    C->>Msg: tracker.releaseReference (in a finally)
+- `trySend` moves ownership when the slot is published, possibly **before the call returns**. On success,
+  keep only the token. The writer may read chunks only inside `write`. The winning receiver, cancellation
+  or shutdown path handles cleanup. Never reclaim a sent chunk on timeout.
+- On `NOT_SENT`, the sender still owns staging. Call `discardStaged(batch, ordinal)` once for unsent work,
+  including during shutdown. A full ring abandons the batch. `abandon(batch)` alone does not clean staging.
+- Poll `tryComplete(batch)` to drain replies. Only `true` permits publication, not a write or a single reply.
+  On failure or timeout abandon the batch, discard unsent staging and retry with fresh borrows and a higher
+  batch ID. Treat partial writes as uncommitted. The channel does not provide storage durability.
 
-    alt this release took refCount to 0 (the last holder)
-        Msg->>Pool: release to pool, resetHook (exactly once)
-        Pool-->>Pool: resetHook.apply  [optional]
-        Pool-->>Pool: offer to free list
-    else refCount still > 0
-        note over Msg: other holders still read it, it stays out of the pool
-    end
-```
+## Diagnose exhaustion
 
-## Manual vs automatic checklist
+Reuse a caller-owned `PoolStats` and call `pool.stats(stats)` from a monitoring thread. Only `live` and
+`creating` are sampled atomically together. `availableCount()` is an observation, never a reservation.
+It adds the hinted counts to a scan of up to eight direct cells per partition. Multi-partition
+history pools count returns against the slot's partition, even if another thread returns the object.
+Other pools use one counter. A return can be counted just before publication. Only a successful
+slot claim followed by the tracker checks gives a borrower ownership. An exhausted probe can read
+one count per partition to decide whether a recovery scan is needed. Keep monitoring off the
+per-message path.
 
-- Manual (EventSource author):
-    - Acquire from pool: pool.acquire()
-    - Set fields on the pooled object
-    - Publish to the framework (publisher.publish(msg))
-    - The publisher MAY NOT continue to use the object after it has been published within its method scope; the framework manages references from the point of publish onward.
-    - No explicit release is required from the origin after publish: the reference acquire handed over passes to the publisher, which releases it once every queue holds its own (or at once, if nothing took the object). There is no end-of-cycle return: the object goes back to the pool on the release that takes the count to zero, whichever holder makes it. A publish whose data mapper throws, or maps the input to something else, releases the input's reference.
-    - Do not retain the object beyond the event cycle; copy data if needed.
+| Signal | What to check |
+| --- | --- |
+| `available`, `live`, `creating`, `spares` | Live includes borrowed, free and spare objects. Low availability below capacity may mean cold stock, spent spares or retirement. Check prefill and replenish. |
+| `probeMisses`, `waiters`, `waits`, `timeouts`, `interruptions` | Compare failed probes, current waiters and cumulative waits with queue backlogs and paused sends. If stock stays low after draining, trace outstanding references. |
+| `factoryFailures`, `resetFailures`, `retired` | Repair the factory or reset hook before replenishing. Removal also retires inventory. |
+| `rejectedStale`, `lateRelease`, `rejectedDirectRelease`, `invariantFaults` | Investigate stale aliases, duplicate cleanup, direct returns and tracker identity. |
+| `configConflicts`, `capacity`, `partitions`, `queueSlots`, `spillSlots` | Check the winning registration. The conflict flag counts the first warning; `queueSlots` counts physical history or queue positions, not extra objects. |
 
-- Manual (any out-of-band holder):
-    - If you take ownership outside the normal pipeline, call tracker.acquireReference() and later tracker.releaseReference().
+## Related APIs
 
-- Automatic (framework):
-    - Publisher acquires a reference for each queue offer, releases it on abandonment, and releases the origin reference after the last queue.
-    - Consumers release their reference after dispatch completes.
-    - The last release returns the object to the pool.
-    - Reset hook executes before the object is placed back on the free list.
-
-## Return-to-pool decision (flow)
-
-```mermaid
-flowchart TD
-    A[A holder calls releaseReference
-    publisher after the last offer, a dropped offer, a consumer after dispatch] --> B{Did this release take refCount to 0?}
-    B -- No --> C[Object stays out of the pool
-    the remaining holders release later]
-    C --> A
-    B -- Yes --> E[Execute resetHook if provided]
-    E --> F[Offer object to pool free list partitioned MPMC]
-    F --> G[Object available for reuse]
-```
+- [ObjectPool]({{source_root}}/main/java/com/telamin/mongoose/service/pool/ObjectPool.java) and
+  [ObjectPoolsRegistry]({{source_root}}/main/java/com/telamin/mongoose/service/pool/ObjectPoolsRegistry.java)
+- [PoolAware]({{source_root}}/main/java/com/telamin/mongoose/service/pool/PoolAware.java) and
+  [PoolTracker]({{source_root}}/main/java/com/telamin/mongoose/service/pool/impl/PoolTracker.java)
+- [EventToQueuePublisher]({{source_root}}/main/java/com/telamin/mongoose/dispatch/EventToQueuePublisher.java)
+  and [mapping examples](../example/how-to/how-to-data-mapping.md)

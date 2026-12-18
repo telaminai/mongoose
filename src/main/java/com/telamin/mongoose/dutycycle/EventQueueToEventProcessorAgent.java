@@ -8,13 +8,13 @@ package com.telamin.mongoose.dutycycle;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.annotations.feature.Experimental;
 import com.telamin.fluxtion.runtime.event.BroadcastEvent;
-import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
+import com.telamin.mongoose.dispatch.EventToQueuePublisher;
 import com.telamin.mongoose.replay.GroupRecorder;
 import com.telamin.mongoose.replay.JournalledItem;
 import com.telamin.mongoose.replay.ReplayRoute;
 import com.telamin.mongoose.service.EventToInvokeStrategy;
-import com.telamin.mongoose.service.pool.PoolAware;
+import static com.telamin.mongoose.dispatch.PoolReferences.trackerOf;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -116,22 +116,23 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         Object event;
         boolean marking = recorder != null && dropMarks != null;
         while (processed < batchLimit && (!marking || markDropsThen()) && (event = inputQueue.poll()) != null) {
-            // a drop marked after the check above but before this item was offered precedes it: mark it first, so the
-            // Dropped entry lands exactly where the items were lost (review of 1d925ee, finding 7)
-            if (marking) markDrops(inputQueue.removedCount() - 1);
-            if (event instanceof com.telamin.mongoose.service.feedstatus.FeedStatus && !route.isEmpty()
-                    && !com.telamin.mongoose.service.CallBackType.ON_EVENT_CALL_BACK.name().equals(route)) {
-                // an in-band feed status (docs/design/feed-caught-up.md) reaches onEvent processors only: a typed
-                // callback route cannot take it. Taken and counted, so the host still sees the queue drained
-                processed++;
-                if (dispatched != null) dispatched.lazySet(dispatched.get() + 1);
-                continue;
-            }
             // this queue's reference to a pooled event is held until every processor has been given it (released in
             // the finally below, so a failure that escapes the retry loop cannot leak it)
             PoolTracker<?> tracker = trackerOf(event);
             failureMarks = null;    // RECORD: the processors whose input of this item is marked Failed, so far
+            Throwable processingFailure = null;
             try {
+                // a drop marked after the check above but before this item was offered precedes it: mark it first, so the
+                // Dropped entry lands exactly where the items were lost (review of 1d925ee, finding 7)
+                if (marking) markDrops(inputQueue.removedCount() - 1);
+                if (event instanceof com.telamin.mongoose.service.feedstatus.FeedStatus && !route.isEmpty()
+                        && !com.telamin.mongoose.service.CallBackType.ON_EVENT_CALL_BACK.name().equals(route)) {
+                    // an in-band feed status (docs/design/feed-caught-up.md) reaches onEvent processors only: a typed
+                    // callback route cannot take it. Taken and counted, so the host still sees the queue drained
+                    processed++;
+                    if (dispatched != null) dispatched.lazySet(dispatched.get() + 1);
+                    continue;
+                }
                 // Replay OFF pays one instanceof and one null check here (measured: DispatchPathJmh). A journalled item
                 // exists only in RECORD mode; it carries its feed's sequence number, and the processor receives the bare
                 // item (R3)
@@ -301,7 +302,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                                 String why = "event skipped after a handwritten failure of " + identified + ": the dispatch"
                                         + " progress is unknown and strategy " + eventToInvokeStrategy.getClass().getName()
                                         + " cannot deliver to a single processor, so neither the thrower alone nor the"
-                                        + " whole fan-out is retried; agent=" + name + ", event=" + event + ", error=" + t;
+                                        + " whole fan-out is retried; agent=" + name + ", eventClass=" + (event == null ? "null" : event.getClass().getName()) + ", errorClass=" + t.getClass().getName();
                                 logger.warning(why);
                                 com.telamin.mongoose.service.error.ErrorReporting.report(
                                         "EventQueueToEventProcessorAgent:" + name, why, t,
@@ -368,7 +369,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                             // With no identity there is no safe retry target. Keep the handwritten reader alive, but
                             // never redispatch peers that may already have produced external effects.
                             String why = "event skipped after an unidentified handwritten dispatch failure; no safe retry target; agent="
-                                    + name + ", error=" + t;
+                                    + name + ", errorClass=" + t.getClass().getName();
                             logger.severe(why);
                             com.telamin.mongoose.service.error.ErrorReporting.report(
                                     "EventQueueToEventProcessorAgent:" + name, why, t,
@@ -381,8 +382,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                                 ", attempt=" + attempt +
                                 (failed == null ? "" : ", processor=" + failed) +
                                 ", eventClass=" + (event == null ? "null" : event.getClass().getName()) +
-                                ", event=" + event +
-                                ", error=" + t;
+                                ", errorClass=" + t.getClass().getName();
                         logger.warning(warnMsg);
                         com.telamin.mongoose.service.error.ErrorReporting.report(
                                 "EventQueueToEventProcessorAgent:" + name,
@@ -395,8 +395,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                                     (failed == null ? "" : ", processor=" + failed
                                             + " (the processors after it are still given the event)") +
                                     ", eventClass=" + (event == null ? "null" : event.getClass().getName()) +
-                                    ", event=" + event +
-                                    ", lastError=" + t;
+                                        ", lastErrorClass=" + t.getClass().getName();
                             logger.severe(errMsg);
                             com.telamin.mongoose.service.error.ErrorReporting.report(
                                     "EventQueueToEventProcessorAgent:" + name,
@@ -429,7 +428,9 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                 if (done && recorder != null && !wholeFailed) {
                     recorder.afterDispatch(sourceName, route, delivered(event), seq, targets);
                 }
-
+            } catch (Throwable failure) {
+                processingFailure = failure;
+                throw failure;
             } finally {
                 if (positionEntered) {
                     positionEntered = false;
@@ -443,11 +444,17 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                     try {
                         tracker.releaseReference();
                     } catch (Throwable t) {
-                        String why = "pooled event reference release failed: agent=" + name + ", error=" + t;
-                        logger.severe(why);
-                        com.telamin.mongoose.service.error.ErrorReporting.report(
-                                "EventQueueToEventProcessorAgent:" + name, why, t,
-                                com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+                        if (processingFailure != null) {
+                            if (processingFailure != t) processingFailure.addSuppressed(t);
+                        } else if (t instanceof VirtualMachineError fatal) {
+                            throw fatal;
+                        } else {
+                            String why = "pooled event reference release failed: agent=" + name + ", errorClass=" + t.getClass().getName();
+                            logger.severe(why);
+                            com.telamin.mongoose.service.error.ErrorReporting.report(
+                                    "EventQueueToEventProcessorAgent:" + name, why, t,
+                                    com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+                        }
                     }
                 }
             }
@@ -496,7 +503,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                     }
                     String warnMsg = "delivery completion callback failed: agent=" + name + ", attempt=" + attempt
                             + (completion.owner() == null ? "" : ", processor=" + completion.owner())
-                            + ", callback=" + completion.callback() + ", event=" + event + ", error=" + t;
+                            + ", callback=" + completion.callback() + ", eventClass=" + (event == null ? "null" : event.getClass().getName()) + ", errorClass=" + t.getClass().getName();
                     logger.warning(warnMsg);
                     com.telamin.mongoose.service.error.ErrorReporting.report("EventQueueToEventProcessorAgent:" + name,
                             warnMsg, t, com.telamin.mongoose.service.error.ErrorEvent.Severity.WARNING);
@@ -504,7 +511,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                         String errMsg = "skipping a delivery completion callback after retries (the item counts as"
                                 + " dispatched, as a failed item does): agent=" + name + ", attempts=" + attempt
                                 + (completion.owner() == null ? "" : ", processor=" + completion.owner())
-                                + ", callback=" + completion.callback() + ", event=" + event + ", lastError=" + t;
+                                + ", callback=" + completion.callback() + ", eventClass=" + (event == null ? "null" : event.getClass().getName()) + ", lastErrorClass=" + t.getClass().getName();
                         logger.severe(errMsg);
                         com.telamin.mongoose.service.error.ErrorReporting.report("EventQueueToEventProcessorAgent:" + name,
                                 errMsg, t, com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
@@ -697,6 +704,10 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     @Override
     public void onClose() {
         logger.info("onClose");
+        if (!EventToQueuePublisher.deferReaderClose(inputQueue, this::discardBacklog)) discardBacklog();
+    }
+
+    private void discardBacklog() {
         // Its producer has been detached (or stopped at server shutdown). Discarding the reader must release the
         // references held by its abandoned backlog, including wrappers, rather than exhaust the source's pool.
         Object event;
@@ -791,33 +802,5 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     @Override
     public java.util.Collection<DataFlow> subscribers() {
         return eventToInvokeStrategy.registeredProcessors();
-    }
-
-    private PoolTracker<?> trackerOf(Object event) {
-        if (event == null) return null;
-        Object candidate = event;
-        if (candidate instanceof com.telamin.mongoose.dispatch.PositionedItem positioned) {
-            candidate = positioned.item();
-        }
-        if (candidate instanceof JournalledItem journalled) { // any group: see doWork
-            candidate = journalled.item();
-        }
-        if (candidate instanceof ReplayRecord rr) {
-            candidate = rr.getEvent();
-        }
-        if (candidate instanceof BroadcastEvent be) {
-            candidate = be.getEvent();
-        }
-        // If the current candidate is already PoolAware, prefer its tracker (future-proof for pooled wrappers)
-        if (candidate instanceof PoolAware paDirect) {
-            return paDirect.getPoolTracker();
-        }
-        if (candidate instanceof NamedFeedEvent<?> nfe) {
-            Object data = nfe.data();
-            if (data instanceof PoolAware pa) {
-                return pa.getPoolTracker();
-            }
-        }
-        return null;
     }
 }

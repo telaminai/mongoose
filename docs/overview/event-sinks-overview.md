@@ -140,8 +140,9 @@ Related docs:
 Use pools to stabilize latency and minimize allocations:
 
 - Reuse outbound message envelopes, builders, and byte buffers
-- Return objects to the pool after successful dispatch/flush
-- Define ownership clearly: a pooled object shouldn’t be reused until the sink has completed with it
+- For asynchronous I/O, copy the input into sink-owned storage before the callback returns.
+- Release a sink-owned borrow once when I/O finishes, including failure or cancellation once the buffer is no longer
+  in use. Do not release a framework-owned input or a reference already transferred to a publisher.
 
 Resources in this repo:
 

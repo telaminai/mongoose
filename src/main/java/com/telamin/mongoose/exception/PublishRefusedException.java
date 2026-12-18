@@ -13,12 +13,10 @@ package com.telamin.mongoose.exception;
  * <b>The refusal is all-or-nothing.</b> No queue of the feed holds the item, no sequence number was consumed and no
  * journal entry was written, so a caller that retries does not duplicate it.
  * <p>
- * <b>Pooled items.</b> The publisher has released the reference that was handed over with the item, so a pooled item
- * has gone back to its pool, and been reset by it, before this is thrown: the caller's instance no longer holds its
- * payload. A caller that may retry must <b>copy the payload before publishing</b>, then on refusal acquire a fresh
- * instance and fill it from that copy. It must never publish the refused instance again (its tracker would report
- * "already returned", or, if the pool has reissued it, the retry would corrupt the new holder's item).
- * {@link #item()} is a description taken before the release, never the instance.
+ * <b>Pooled items.</b> Refusal consumes the submitted reference. Do not read, close or retry that borrow.
+ * Other holders may still own references, or the pool may already have reissued the object. Save the payload
+ * before publishing and rebuild from it in a fresh borrow. This differs from a false return from
+ * {@code tryPublish}, which leaves the caller's reference intact.
  */
 public class PublishRefusedException extends FluxtionServerException {
 
@@ -86,7 +84,7 @@ public class PublishRefusedException extends FluxtionServerException {
         return waitedNanos;
     }
 
-    /** {@code String.valueOf} of the refused (mapped) item, taken before its pooled reference was released. */
+    /** The queue publisher supplies the mapped item's class name, not the payload or its string representation. */
     public String item() {
         return item;
     }

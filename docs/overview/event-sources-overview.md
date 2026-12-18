@@ -198,7 +198,8 @@ For high‑throughput, low‑latency workloads, use object pools to reuse event 
 
 - Pools reduce GC pressure and stabilize latency by reusing event objects, builders, or byte buffers.
 - Pair pooling with careful value mapping to write into preallocated objects.
-- Return objects to the pool when handlers finish processing or after dispatch completes (depending on ownership model).
+- On an agent thread use `tryAcquire()` on a prefilled pool. If it returns `null`, defer reading the next item.
+- After handing the borrow to the queue publisher, do not read, close or release it. The framework owns cleanup.
 
 Resources in this repo:
 
@@ -209,8 +210,8 @@ Resources in this repo:
 
 Guidelines:
 
-- Be explicit about object ownership: the publisher should not reuse a pooled object until all consumers have completed,
-  especially for broadcast. Consider copying scalar values for broadcast or employ reference counting.
+- A `false` result from `tryPublish` leaves the borrow with the source. Retry that borrow later or release it once
+  if abandoning the attempt. A `true` result consumes it, even if a subscriber dropped the message.
 - Avoid sharing mutable state across agents unless you broadcast immutable snapshots or defensive copies.
 
 ## Putting it together: picking a source design

@@ -7,6 +7,7 @@ package com.telamin.mongoose.pool;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.ObjectPoolsRegistry;
 import com.telamin.mongoose.service.pool.PoolAware;
+import com.telamin.mongoose.service.pool.PoolStats;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import com.telamin.mongoose.service.pool.impl.Pools;
 import org.junit.jupiter.api.AfterEach;
@@ -24,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Multi-threaded stress tests for {@link ObjectPoolsRegistry}/{@link Pools} ensuring correctness
@@ -73,7 +75,7 @@ public class ObjectPoolStressTest {
         ObjectPool<PooledMsg> pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, m -> m.payload = 0, capacity);
         primePool(pool, capacity);
 
-        ExecutorService exec = Executors.newFixedThreadPool(threads);
+        ExecutorService exec = Executors.newFixedThreadPool(threads, Thread.ofPlatform().daemon().factory());
         AtomicBoolean running = new AtomicBoolean(true);
         AtomicLong ops = new AtomicLong();
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -117,7 +119,8 @@ public class ObjectPoolStressTest {
         Thread.sleep(durationMs);
         running.set(false);
         exec.shutdown();
-        exec.awaitTermination(10, TimeUnit.SECONDS);
+        assertTrue(exec.awaitTermination(10, TimeUnit.SECONDS), "stalled pool workers");
+        assertTrue(ops.get() > 0, "no completed work");
         long elapsedNs = System.nanoTime() - start;
 
         if (error.get() != null) {
@@ -126,7 +129,7 @@ public class ObjectPoolStressTest {
         assertNull(error.get(), "No exceptions should occur during stress");
 
         // After all threads stopped, pool should contain capacity instances
-        assertEquals(capacity, pool.availableCount(), "pool should be full after stress");
+        assertInventory(pool, capacity);
 
         double secs = elapsedNs / 1_000_000_000.0;
         long totalOps = ops.get();
@@ -145,7 +148,7 @@ public class ObjectPoolStressTest {
         ObjectPool<PooledMsg> pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, m -> m.payload = 0, capacity);
         primePool(pool, capacity);
 
-        ExecutorService exec = Executors.newFixedThreadPool(threads);
+        ExecutorService exec = Executors.newFixedThreadPool(threads, Thread.ofPlatform().daemon().factory());
         AtomicBoolean running = new AtomicBoolean(true);
         AtomicLong ops = new AtomicLong();
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -174,14 +177,15 @@ public class ObjectPoolStressTest {
         Thread.sleep(durationMs);
         running.set(false);
         exec.shutdown();
-        exec.awaitTermination(10, TimeUnit.SECONDS);
+        assertTrue(exec.awaitTermination(10, TimeUnit.SECONDS), "stalled pool workers");
+        assertTrue(ops.get() > 0, "no completed work");
         long elapsedNs = System.nanoTime() - start;
 
         if (error.get() != null) {
             error.get().printStackTrace();
         }
         assertNull(error.get(), "No exceptions should occur during high-contention stress");
-        assertEquals(capacity, pool.availableCount(), "pool should be full after high-contention stress");
+        assertInventory(pool, capacity);
 
         double secs = elapsedNs / 1_000_000_000.0;
         long totalOps = ops.get();
@@ -189,5 +193,16 @@ public class ObjectPoolStressTest {
         System.out.println("[ObjectPoolStressTest-HighContention] threads=" + threads + ", capacity=" + capacity +
                 ", durationMs=" + durationMs + ", ops=" + totalOps + String.format(
                 ", rate=%.1f ops/s", rate));
+    }
+    private static void assertInventory(ObjectPool<?> pool, int capacity) {
+        var stats = new PoolStats();
+        pool.stats(stats);
+        String detail = "live=" + stats.live + ", creating=" + stats.creating + ", retired=" + stats.retired
+                + ", faults=" + stats.invariantFaults + ", reset failures=" + stats.resetFailures;
+        assertEquals(capacity, pool.availableCount(), detail);
+        assertEquals(capacity, stats.live, detail);
+        assertEquals(0, stats.creating, detail);
+        assertEquals(0, stats.retired, detail);
+        assertEquals(0, stats.invariantFaults, detail);
     }
 }

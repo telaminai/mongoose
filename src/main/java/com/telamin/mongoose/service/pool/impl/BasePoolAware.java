@@ -16,8 +16,7 @@ import com.telamin.mongoose.service.pool.PoolAware;
 public abstract class BasePoolAware implements PoolAware {
 
     /**
-     * Pool lifecycle tracker for this instance. The creating
-     * ObjectPool initialises this tracker via {@link PoolTracker#init}.
+     * The creating pool binds this tracker once for the lifetime of the instance.
      */
     protected final PoolTracker<BasePoolAware> tracker = new PoolTracker<>();
 

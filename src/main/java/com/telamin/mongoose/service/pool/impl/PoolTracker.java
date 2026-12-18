@@ -4,164 +4,206 @@
  */
 package com.telamin.mongoose.service.pool.impl;
 
-import com.telamin.mongoose.service.pool.ObjectPool;
+import com.telamin.mongoose.control.AgentThreads;
 import com.telamin.mongoose.service.pool.PoolAware;
-import lombok.ToString;
 
-import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
- * Tracks the lifecycle of a {@link PoolAware} instance using reference
- * counting. The object is returned to its originating {@link ObjectPoolManager}
- * by the release that takes the count to zero, and only by that release: every
- * holder (the publisher, each queue, each consumer) releases its own reference
- * once it no longer reads the object, and whoever releases last returns it
- * (telaminai/mongoose#54).
+ * One tracker per object for its entire lifetime. A borrow owns one reference;
+ * each extra holder must retain before transfer and release exactly once.
+ * A stamp identifies a borrow, not an individual holder. No-argument operations
+ * cannot distinguish an old reference from a later borrow of the same instance.
  */
-@ToString
 public final class PoolTracker<T extends PoolAware> {
+    private static final int SHIFT = 24;
+    private static final long MASK = (1L << SHIFT) - 1;
+    private static final long MAX_STAMP = (1L << 40) - 1;
+    private static final int FREE = 1, RETURNING = 2, DETACHED = 3, RETIRED = 4, BINDING = 5;
+    private static final int LIVE = 16; // one reference, then increment by one per retain
 
-    private volatile ObjectPool<T> pool;
-    private volatile T owner;
-    private final AtomicInteger refCount = new AtomicInteger(0);
-    // Guard to ensure returnToPool is performed at most once per cycle.
-    private final AtomicBoolean returned = new AtomicBoolean(false);
-    /** Set by {@link #removeFromPool()}: the owner is outside pool management for good, and its references are not counted. */
-    private volatile boolean detached;
+    private final AtomicLong state = new AtomicLong();
+    // Admission history only, not a second lifecycle word. Stamps never wrap;
+    // the same single borrow cannot be staged again, even on another channel.
+    @SuppressWarnings("rawtypes")
+    private static final AtomicLongFieldUpdater<PoolTracker> LAST_MOVE =
+            AtomicLongFieldUpdater.newUpdater(PoolTracker.class, "lastMove");
+    private volatile long lastMove;
+    private ObjectPoolManager<T> pool;
+    private T owner;
+    private Integer slot; // boxed once at binding for the free-queue hint
 
-    /**
-     * Optional reset invoked when returning to pool.
-     */
-    private volatile Consumer<T> onReturn;
-
-    public PoolTracker() {
+    void bind(ObjectPoolManager<T> pool, T owner, Integer slot) {
+        // Claim before touching either field. FREE publishes both to borrowers.
+        if (!state.compareAndSet(0, BINDING)) throw new IllegalStateException("Tracker already bound");
+        this.pool = pool;
+        this.owner = owner;
+        this.slot = slot;
+        state.set(FREE);
     }
 
-    /**
-     * Initialises (or reactivates) the tracker when an instance is acquired from a pool.
-     * If this is the first acquisition for this instance, binds the tracker permanently
-     * to its owner and originating pool. For subsequent acquisitions, only the lifecycle
-     * counters are reset.
-     */
-    void init(ObjectPool<T> pool, T owner, Consumer<T> onReturn) {
-        Objects.requireNonNull(pool, "pool");
-        Objects.requireNonNull(owner, "owner");
-        // Bind pool/owner once: the owner never changes for the lifetime of this tracker.
-        if (this.pool == null) {
-            this.pool = pool;
-            this.owner = owner;
-        }
-        // Always use the latest reset hook (optional), allows pool config changes to take effect.
-        this.onReturn = onReturn;
-        // Reactivate lifecycle
-        refCount.set(1);
-        returned.set(false);
+    int slot() {
+        return slot;
     }
 
-    /**
-     * Acquire one additional reference to the owner.
-     */
-    public void acquireReference() {
-        if (detached) {
-            return;
-        }
-        // If already returned, acquiring is invalid
-        if (returned.get()) {
-            throw new IllegalStateException("Cannot acquire reference: object already returned to pool");
-        }
-        ensureInitialised();
-        refCount.incrementAndGet();
+    Integer hint() {
+        return slot;
     }
 
-    /**
-     * Release a reference. The release that takes the count to zero returns the owner to its pool; no other call
-     * does, so an object is never recycled while a holder that has not yet released still reads it.
-     * <p>
-     * The count never goes below zero: a release with no reference held, while the object is still out of the pool,
-     * is a double release and is refused with an {@link IllegalStateException}. A late release after the object has
-     * gone back to the pool is tolerated as a no-op.
-     * <p>
-     * <b>The late-release no-op holds only until the object is acquired again.</b> Once the pool hands the object out
-     * again its tracker is re-initialised (count 1, not returned), so a late release from a previous holder then
-     * counts against the NEW holder's reference (an ABA): it can take the count to zero and return the object while
-     * the new holder still uses it, or make the new holder's own release fail as a double release. A holder must
-     * therefore release exactly once per reference it acquired, and never after it has given its reference up.
-     */
-    public void releaseReference() {
-        if (detached || returned.get()) {
-            return;
-        }
-        ensureInitialised();
-        while (true) {
-            int current = refCount.get();
-            if (current <= 0) {
-                if (returned.get()) {
-                    return; // raced with the release that returned it: a late release
-                }
-                throw new IllegalStateException("PoolTracker underflow: release called more times than acquired: " + owner);
-            }
-            if (refCount.compareAndSet(current, current - 1)) {
-                if (current == 1) {
-                    doReturnOnce();
-                }
-                return;
-            }
-        }
+    T owner() {
+        return owner;
     }
 
-    /**
-     * Compatibility no-op. The release that removes the last reference already returns the object to its pool.
-     * Callers may still pair this method with {@link #releaseReference()}, including after the object has been
-     * acquired again, but this call must never claim ownership of that later acquisition.
-     *
-     * <p>In particular, checking for a zero count here and then claiming a return with a separate CAS is unsafe:
-     * another release may return and reactivate the object between the check and the CAS. Only the release that
-     * actually changes the count to zero owns the return operation.
-     */
-    public void returnToPool() {
-        ensureInitialised();
+    private static int status(long word) {
+        return (int) (word & MASK);
     }
 
-    private void doReturnOnce() {
-        final T toReturn = owner; // owner is stable
-        if (toReturn != null && returned.compareAndSet(false, true)) {
-            final Consumer<T> reset = onReturn;
-            final ObjectPool<T> p = pool; // pool is stable
-            p.release(toReturn, reset);
+    boolean borrow(ObjectPoolManager<T> source, T item) {
+        long word = state.get();
+        if (status(word) != FREE || pool != source || owner != item) {
+            source.invalidEntry();
+            return false;
         }
-    }
-
-    /**
-     * Detach the owner from the pool permanently. The pool will create and
-     * stage a fresh replacement instance on its free list. After this call,
-     * the owner will never be returned to the pool even when its reference
-     * count reaches zero; late releases are tolerated.
-     */
-    public void removeFromPool() {
-        ensureInitialised();
-        // Mark returned to prevent any future return attempts
-        detached = true;
-        returned.set(true);
-        final ObjectPool<T> p = pool;
-        final T toDetach = owner;
-        if (p != null && toDetach != null) {
-            p.removeFromPool(toDetach);
+        long nextStamp = (word >>> SHIFT) + 1;
+        if (nextStamp > MAX_STAMP) {
+            if (state.compareAndSet(word, (word & ~MASK) | RETIRED)) pool.retired(slot);
+            return false;
         }
+        if (state.compareAndSet(word, (nextStamp << SHIFT) | LIVE)) return true;
+        source.invalidEntry();
+        return false;
     }
 
-    private void ensureInitialised() {
-        if (pool == null || owner == null) {
-            throw new IllegalStateException("PoolTracker not initialised by ObjectPool");
+    boolean retireFree(ObjectPoolManager<T> source, T item) {
+        long word = state.get();
+        return status(word) == FREE && pool == source && owner == item
+                && state.compareAndSet(word, (word & ~MASK) | RETIRED);
+    }
+
+    /** Read only while holding a reference. Keep this value outside the reusable object. */
+    public long stamp() {
+        long word = state.get();
+        if (status(word) < LIVE) throw new IllegalStateException("No live borrow");
+        return word >>> SHIFT;
+    }
+
+    // Service descriptors capture the tracker once, never via an already moved chunk.
+    boolean soleOwner(PoolAware item, long stamp) {
+        long word = state.get();
+        return status(word) == LIVE && word >>> SHIFT == stamp && owner == item;
+    }
+
+    boolean reserveMove(PoolAware item, long stamp) {
+        long previous = lastMove;
+        return previous < stamp && soleOwner(item, stamp)
+                && LAST_MOVE.compareAndSet(this, previous, stamp);
+    }
+
+    enum MoveRelease { RETURNED, RETIRED, INVALID }
+
+    // Same checked final-release transition as release(stamp), but a move must
+    // never decrement a shared borrow, and retirement vetoes job completion.
+    MoveRelease releaseMoved(PoolAware item, long stamp) {
+        long word = state.get();
+        if (status(word) != LIVE || word >>> SHIFT != stamp || owner != item
+                || !state.compareAndSet(word, (word & ~MASK) | RETURNING)) {
+            if (status(word) != 0 && status(word) != BINDING) pool.rejectedRelease(true);
+            return MoveRelease.INVALID;
         }
+        return pool.recycle(owner, this) ? MoveRelease.RETURNED : MoveRelease.RETIRED;
     }
 
-    /**
-     * For testing/metrics.
-     */
+    public boolean isDetached() {
+        return status(state.get()) == DETACHED;
+    }
+
     public int currentRefCount() {
-        return refCount.get();
+        return Math.max(0, status(state.get()) - LIVE + 1);
+    }
+
+    public void acquireReference() {
+        retain(stamp());
+    }
+
+    /** Retain only within the same borrow, even if a competing CAS forces a retry. */
+    public void retain(long stamp) {
+        for (;;) {
+            long word = state.get();
+            if (word >>> SHIFT != stamp || status(word) < LIVE || status(word) == MASK) {
+                throw new IllegalStateException("Invalid retain: stale, not live or reference limit reached");
+            }
+            if (state.compareAndSet(word, word + 1)) return;
+        }
+    }
+
+    /** A late release is tolerated only until the next borrow. */
+    public void releaseReference() {
+        long word = boundState();
+        releaseBorrow(word >>> SHIFT, word, false);
+    }
+
+    /** Returns false without decrementing a new owner's reference on a stale release. */
+    public boolean release(long stamp) {
+        return releaseBorrow(stamp, state.get(), true);
+    }
+
+    private boolean releaseBorrow(long stamp, long word, boolean checked) {
+        for (;;) {
+            int count = status(word);
+            if (word >>> SHIFT != stamp || count < LIVE) {
+                if (count != 0 && count != BINDING) pool.rejectedRelease(checked);
+                return false;
+            }
+            long next = count == LIVE ? (word & ~MASK) | RETURNING : word - 1;
+            if (state.compareAndSet(word, next)) {
+                if (count == LIVE) pool.recycle(owner, this);
+                return true;
+            }
+            word = state.get();
+        }
+    }
+
+    void finishReturn(ObjectPoolManager<T> source, T item, boolean retire) {
+        long word = state.get();
+        if (status(word) != RETURNING || pool != source || item != owner
+                || !state.compareAndSet(word, (word & ~MASK) | (retire ? RETIRED : FREE))) {
+            throw new IllegalStateException("Not the final returning owner");
+        }
+    }
+
+    /**
+     * Detach a sole reference. On agent threads this requires a ready spare.
+     * Off-thread, a failed replacement does not undo the transfer.
+     */
+    public boolean detach(long stamp) {
+        long word = state.get();
+        if (status(word) != LIVE || word >>> SHIFT != stamp) return false;
+        if (AgentThreads.isAgentThread()) return pool.detachWithSpare(this, word);
+        if (!markDetached(word)) return false;
+        pool.replaceDetached(slot);
+        return true;
+    }
+
+    boolean markDetached(long word) {
+        return status(word) == LIVE && state.compareAndSet(word, (word & ~MASK) | DETACHED);
+    }
+
+    /** @deprecated Prefer {@link #detach(long)}. Refuses shared or inactive objects. */
+    @Deprecated
+    public void removeFromPool() {
+        if (!detach(stamp())) throw new IllegalStateException("Detach requires sole ownership and a safe replacement");
+    }
+
+    /** @deprecated No-op; only releasing the last reference returns an object. */
+    @Deprecated
+    public void returnToPool() {
+        boundState();
+    }
+
+    private long boundState() {
+        long word = state.get();
+        if (word == 0 || word == BINDING) throw new IllegalStateException("PoolTracker not initialised");
+        return word;
     }
 }

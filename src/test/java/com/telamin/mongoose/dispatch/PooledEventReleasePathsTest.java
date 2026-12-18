@@ -49,9 +49,10 @@ public class PooledEventReleasePathsTest {
         }
     }
 
-    /** A pooled event whose toString throws: the agent's failure logging then throws out of its catch block. */
+    /** Failure logging must not invoke payload formatting. */
     static class BadToStringMsg implements PoolAware {
         final PoolTracker<BadToStringMsg> tracker = new PoolTracker<>();
+        int formatted;
 
         @Override
         public PoolTracker<BadToStringMsg> getPoolTracker() {
@@ -60,6 +61,7 @@ public class PooledEventReleasePathsTest {
 
         @Override
         public String toString() {
+            formatted++;
             throw new IllegalStateException("toString failed");
         }
     }
@@ -102,7 +104,7 @@ public class PooledEventReleasePathsTest {
     }
 
     @Test
-    void aFailureThatEscapesTheRetryLoopStillReleasesTheQueuesReference() {
+    void failureLoggingDoesNotFormatThePayloadAndReleasesTheQueuesReference() {
         ObjectPool<BadToStringMsg> pool = Pools.SHARED.getOrCreate(BadToStringMsg.class, BadToStringMsg::new, m -> { }, 2);
         OneToOneConcurrentArrayQueue<Object> q = new OneToOneConcurrentArrayQueue<>(8);
         EventToOnEventInvokeStrategy strategy = new EventToOnEventInvokeStrategy();
@@ -112,8 +114,8 @@ public class PooledEventReleasePathsTest {
 
         BadToStringMsg msg = pool.acquire(); // the reference acquire hands over is the queue's
         q.offer(msg);
-        // the warning built in the catch block calls event.toString(), which throws out of the retry loop
-        assertThrows(IllegalStateException.class, agent::doWork);
+        assertEquals(1, agent.doWork());
+        assertEquals(0, msg.formatted);
         assertEquals(0, msg.getPoolTracker().currentRefCount(), "the queue's reference is released");
         assertEquals(1, pool.availableCount(), "the event is back in the pool");
     }
@@ -222,7 +224,7 @@ public class PooledEventReleasePathsTest {
         for (int i = 0; i < 3; i++) {
             assertEquals(101 + i, cached.get(i).payload, "a detached item is never reset or recycled");
         }
-        Msg fresh = assertTimeoutPreemptively(Duration.ofSeconds(5), pool::acquire);
+        Msg fresh = assertTimeoutPreemptively(Duration.ofSeconds(5), () -> pool.acquire());
         assertFalse(cached.contains(fresh), "the pool hands out a replacement, never a detached item");
     }
 

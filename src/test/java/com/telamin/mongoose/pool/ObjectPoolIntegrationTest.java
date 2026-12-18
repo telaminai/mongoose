@@ -8,6 +8,7 @@ import com.telamin.mongoose.dispatch.EventToQueuePublisher;
 import com.telamin.mongoose.service.EventSource;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.PoolAware;
+import com.telamin.mongoose.service.pool.RetentionCopy;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import com.telamin.mongoose.service.pool.impl.Pools;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -17,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class ObjectPoolIntegrationTest {
 
-    static class PooledMessage implements PoolAware {
+    static class PooledMessage implements PoolAware, RetentionCopy {
         final PoolTracker<PooledMessage> tracker = new PoolTracker<>();
         String value;
 
@@ -27,7 +28,7 @@ public class ObjectPoolIntegrationTest {
         }
 
         @Override
-        public String toString() {
+        public String copyForRetention() {
             return "PooledMessage{" + value + '}';
         }
     }

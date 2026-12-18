@@ -9,6 +9,7 @@ import com.telamin.mongoose.dutycycle.EventQueueToEventProcessorAgent;
 import com.telamin.mongoose.service.EventToInvokeStrategy;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.PoolAware;
+import com.telamin.mongoose.service.pool.RetentionCopy;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import com.telamin.mongoose.service.pool.impl.Pools;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -37,7 +38,7 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class PooledEventLifetimeTest {
 
-    static class Msg implements PoolAware {
+    static class Msg implements PoolAware, RetentionCopy {
         final PoolTracker<Msg> tracker = new PoolTracker<>();
         volatile long payload;
 
@@ -47,7 +48,7 @@ public class PooledEventLifetimeTest {
         }
 
         @Override
-        public String toString() {
+        public String copyForRetention() {
             return "Msg{" + payload + '}';
         }
     }

@@ -14,8 +14,11 @@ import com.telamin.mongoose.replay.EventJournal;
 import com.telamin.mongoose.replay.JournalledItem;
 import com.telamin.mongoose.service.EventSource;
 import com.telamin.mongoose.exception.PublishRefusedException;
+import com.telamin.mongoose.exception.QueuePublishException;
 import com.telamin.mongoose.service.counters.MongooseCounter;
-import com.telamin.mongoose.service.pool.PoolAware;
+import com.telamin.mongoose.service.pool.RetentionCopy;
+
+import static com.telamin.mongoose.dispatch.PoolReferences.trackerOf;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import lombok.Getter;
 import lombok.Setter;
@@ -44,6 +47,11 @@ import java.util.logging.Level;
 public class EventToQueuePublisher<T> {
 
     private final List<NamedQueue> targetQueues = new CopyOnWriteArrayList<>();
+
+    /** Live read-only view. Changes must go through admission and acknowledgement bookkeeping. */
+    public List<NamedQueue> getTargetQueues() {
+        return Collections.unmodifiableList(targetQueues);
+    }
     /** Only read on a drop; guarded by publishLock, so delivered events pay no lookup or counter cost. */
     @Getter(lombok.AccessLevel.NONE)
     private final java.util.Map<NamedQueue, QueueDrops> queueDrops = new java.util.HashMap<>();
@@ -161,8 +169,7 @@ public class EventToQueuePublisher<T> {
      * publisher's lock up the stack (review of 35bdeb2, finding 1; review of 1d925ee, the exact zero-default-cost form).
      * A dispatch runs user code under its publish lock (a data mapper, a journal codec, an item's toString, an error
      * listener); a publish from there into a BLOCK_WITH_DEADLINE feed must not wait, or it would hold the outer lock for
-     * the deadline. Consulted only on the blocking path, never by a default-policy publish. Leaf lock: held only to
-     * register or to iterate.
+     * the deadline. Consulted only on the blocking path and at reader shutdown, never by a default-policy publish.
      */
     private static final java.util.concurrent.atomic.AtomicReference<java.lang.ref.WeakReference<?>[]> PUBLISHERS =
             new java.util.concurrent.atomic.AtomicReference<>(new java.lang.ref.WeakReference<?>[0]);
@@ -194,7 +201,7 @@ public class EventToQueuePublisher<T> {
     private final java.util.Set<String> boundGroups = new java.util.HashSet<>();
     @Getter(lombok.AccessLevel.NONE)
     private boolean cacheReplayWarned;
-    /** True while a commit on a feed with a blocking queue is offering its item; guarded by the publish lock. */
+    /** Reserve admission through mapping and commit; guarded by the publish lock. */
     @Getter(lombok.AccessLevel.NONE)
     private boolean committing;
     /**
@@ -202,12 +209,47 @@ public class EventToQueuePublisher<T> {
      * startComplete, dispatchCachedEventLog), run in order once it completes; guarded by the lock.
      */
     @Getter(lombok.AccessLevel.NONE)
-    private final java.util.ArrayDeque<Deferred> deferredDuringCommit = new java.util.ArrayDeque<>();
+    private java.util.ArrayDeque<Deferred> deferredDuringCommit = new java.util.ArrayDeque<>();
     /** True while the outermost commit drains {@link #deferredDuringCommit}; nested commits only append. */
     @Getter(lombok.AccessLevel.NONE)
     private boolean drainingDeferred;
 
-    private enum DeferredKind { PUBLISH, PUBLISH_OR_CACHE, CACHE, REPLAY, START_COMPLETE, DISPATCH_CACHED, FEED_STATUS }
+    private static final class Mapped {
+        Object value;
+    }
+
+    private enum DeferredKind { PUBLISH, PUBLISH_OR_CACHE, CACHE, REPLAY, START_COMPLETE, DISPATCH_CACHED, FEED_STATUS, SUBSCRIPTION }
+
+    // A reentrant subscription change must not replace the queues whose capacity
+    // we just reserved, or erase the reader from the acknowledgement snapshot.
+    private void deferSubscription(Runnable change) {
+        defer(DeferredKind.SUBSCRIPTION, change);
+    }
+
+    /**
+     * A last-listener removal from a publisher callback can close its reader on the same stack.
+     * Drain only after the reserved offer and unsubscribe. Never acquire another publisher's lock.
+     */
+    public static boolean deferReaderClose(OneToOneConcurrentArrayQueue<?> queue, Runnable discard) {
+        for (var ref : PUBLISHERS.get()) {
+            if (!(ref.get() instanceof EventToQueuePublisher<?> publisher)
+                    || !Thread.holdsLock(publisher.publishLock) || !publisher.committing
+                    || !publisher.ackPoints.containsKey(queue)) continue;
+            publisher.deferSubscription(() -> {
+                // Closing polls abandoned items without processing them. Even a
+                // default removedCount acknowledgement must not cross that gap.
+                AckPoint point = publisher.ackPoints.get(queue);
+                if (point != null && point.retained && !queue.isEmpty()) {
+                    long beforeDiscard = queue.removedCount();
+                    var processed = point.processed;
+                    point.processed = () -> Math.min(beforeDiscard, processed.getAsLong());
+                }
+                discard.run();
+            });
+            return true;
+        }
+        return false;
+    }
 
     /**
      * A producer operation deferred until the commit in progress completes; a positioned cache keeps its position, so it
@@ -218,8 +260,31 @@ public class EventToQueuePublisher<T> {
 
     /** Defer an operation made during a commit on this feed. Under the lock; only the committing thread gets here. */
     private void defer(DeferredKind kind, Object item) {
-        deferredDuringCommit.addLast(new Deferred(kind, item, false, null));
+        defer(kind, item, false, null);
     }
+
+    // Reserve the FIFO position before calling application code. A mapper or
+    // reset hook may itself enqueue another operation during this same commit.
+    @SuppressWarnings("unchecked")
+    private void defer(DeferredKind kind, Object item, boolean positioned, Object position) {
+        if (kind == DeferredKind.PUBLISH || kind == DeferredKind.PUBLISH_OR_CACHE || kind == DeferredKind.CACHE) {
+            if (trackerOf(item) != null) {
+                var mapped = new Mapped();
+                var op = new Deferred(kind, mapped, positioned, position);
+                deferredDuringCommit.addLast(op);
+                try {
+                    mapped.value = mapItemSafely((T) item, kind == DeferredKind.CACHE ? "cache" : "publish");
+                } catch (Throwable failure) {
+                    deferredDuringCommit.removeLastOccurrence(op);
+                    throw failure;
+                }
+                return;
+            }
+            item = PoolReferences.snapshot(item);
+        }
+        deferredDuringCommit.addLast(new Deferred(kind, item, positioned, position));
+    }
+
     private static final MongooseCounter NO_COUNTER = NoOpCountersService.INSTANCE.counter("noop");
     @Getter(lombok.AccessLevel.NONE)
     private volatile MongooseCounter downgradeCounter = NO_COUNTER;
@@ -604,6 +669,10 @@ public class EventToQueuePublisher<T> {
         subscriberChangesWaiting.incrementAndGet();
         try {
             synchronized (publishLock) {
+                if (committing) {
+                    deferSubscription(() -> addTargetQueue(targetQueue, name, dropCounter, groupAudit, group, path));
+                    return;
+                }
                 if (!targetQueues.contains(namedQueue)) {
                     QueueDrops binding = new QueueDrops(dropCounter, groupAudit, group, path);
                     binding.settings = overload.forGroup(group);
@@ -1098,6 +1167,10 @@ public class EventToQueuePublisher<T> {
     void bindOverloadExtras(String queueName, MongooseCounter refusals, MongooseCounter blocks,
                             MongooseCounter blockedNanos, MongooseCounter blockedMaxNanos, DropMarks marks) {
         synchronized (publishLock) {
+            if (committing) {
+                deferSubscription(() -> bindOverloadExtras(queueName, refusals, blocks, blockedNanos, blockedMaxNanos, marks));
+                return;
+            }
             for (var e : queueDrops.entrySet()) {
                 if (!e.getKey().name().equals(queueName)) continue;
                 QueueDrops b = e.getValue();
@@ -1188,6 +1261,10 @@ public class EventToQueuePublisher<T> {
     public void bindAcknowledgementPoint(OneToOneConcurrentArrayQueue<Object> queue, java.util.function.LongSupplier processed) {
         java.util.Objects.requireNonNull(processed, "processed must be non-null");
         synchronized (publishLock) {
+            if (committing) {
+                deferSubscription(() -> bindAcknowledgementPoint(queue, processed));
+                return;
+            }
             AckPoint point = ackPoints.get(queue);
             if (point != null) point.processed = processed;
         }
@@ -1245,7 +1322,7 @@ public class EventToQueuePublisher<T> {
     private boolean tryPublishSerialised(T item, Object position, boolean tracked) {
         {
             if (!startComplete) {
-                cachePositioned(item, tracked, position);
+                cachePositioned(item, tracked, position, false);
                 return true;
             }
             if (cacheReadPointer < eventLog.size() && !dispatchCached(CacheFlush.NEVER_DROP)) {
@@ -1261,12 +1338,20 @@ public class EventToQueuePublisher<T> {
                 return pause();
             }
             paused = false;
-            Object mappedItem = mapItemSafely(item, "publish");
-            if (mappedItem == null) {
-                if (tracked) pendingAcks.addDone(sequenceNumber, position);
-                return true;
+            // Room is reserved now. Mapping, snapshotting and even releasing the
+            // input can call back into this feed before the first offer.
+            committing = true;
+            Throwable primary = null;
+            try {
+                Object mappedItem = mapItemSafely(item, "publish");
+                if (mappedItem != null) commit(mappedItem, tracked, position);
+                else if (tracked) pendingAcks.addDone(sequenceNumber, position);
+            } catch (Throwable failure) {
+                primary = failure;
+                throw failure;
+            } finally {
+                finishReservation(primary);
             }
-            publishMapped(item, mappedItem, tracked, position);
             return true;
         }
     }
@@ -1354,10 +1439,10 @@ public class EventToQueuePublisher<T> {
             boolean positioned = committer != null && position != null;
             if (committing) {
                 // run once the commit in progress completes, still at its own position (review R2)
-                deferredDuringCommit.addLast(new Deferred(DeferredKind.CACHE, item, positioned, position));
+                defer(DeferredKind.CACHE, item, positioned, position);
                 return;
             }
-            cachePositioned(item, positioned, position);
+            cachePositioned(item, positioned, position, false);
         }
     }
 
@@ -1367,21 +1452,21 @@ public class EventToQueuePublisher<T> {
      * between this one's position and its entry in the event log, nor take its position. A nested tryPublish is told to
      * retry; any other producer operation is deferred until this item is cached, then run in order. Under the lock.
      */
-    private void cachePositioned(T item, boolean positioned, Object position) {
+    private void cachePositioned(T item, boolean positioned, Object position, boolean deferred) {
         if (!positioned || committing) {
-            cacheSerialised(item, positioned, position);
+            cacheSerialised(item, positioned, position, deferred);
             return;
         }
         committing = true;
-        boolean cached = false;
+        Throwable primary = null;
         try {
-            cacheSerialised(item, true, position);
-            cached = true;
+            cacheSerialised(item, true, position, deferred);
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
         } finally {
-            committing = false;
-            if (!cached && !drainingDeferred) discardDeferred();
+            finishReservation(primary);
         }
-        if (!drainingDeferred) drainDeferred();
     }
 
     /**
@@ -1436,8 +1521,8 @@ public class EventToQueuePublisher<T> {
 
     /**
      * Acknowledge, to the committer, every positioned item that has been processed: each queue it was delivered to has
-     * dispatched it (and any processing checkpoint on that queue is durable through it). A queue removed since, or whose
-     * group is fenced or dead, no longer holds it back. Call from the source's own thread, typically at the start of
+     * dispatched it (and any processing checkpoint on that queue is durable through it). Removing a reader with an
+     * unprocessed backlog does not acknowledge it. Call from the source's own thread, typically at the start of
      * each duty cycle and at stop; the committer runs on that thread, outside the publish lock.
      *
      * @return how many acknowledgements were delivered (after coalescing)
@@ -1587,7 +1672,7 @@ public class EventToQueuePublisher<T> {
             log.fine("mapped itemToPublish is null");
             return;
         }
-        publishMapped(itemToPublish, mappedItem);
+        publishMapped(mappedItem);
     }
 
     /**
@@ -1626,34 +1711,42 @@ public class EventToQueuePublisher<T> {
                 log.fine("mapped itemToPublish is null");
                 return;
             }
-            NamedQueue fenced = unavailableTarget();
-            if (fenced != null) throw refuse(mappedItem, fenced, PublishRefusedException.Reason.TARGET_UNAVAILABLE, 0);
-            blocker = blockerWithoutRoom();
-            if (blocker == null) {
-                publishMapped(itemToPublish, mappedItem);
-                return;
-            }
-            if (heldByAnotherPublisher()) {
-                // nested in another publisher's dispatch: waiting would hold that lock for the deadline (finding 1)
-                String nested = "publish nested inside a publisher's dispatch";
-                noteDowngrade(nested);
-                currentDowngrade = nested;
-                try {
-                    publishMapped(itemToPublish, mappedItem);
-                } finally {
-                    currentDowngrade = null;
+            boolean handedOff = false;
+            try {
+                NamedQueue fenced = unavailableTarget();
+                if (fenced != null) throw refuse(mappedItem, fenced, PublishRefusedException.Reason.TARGET_UNAVAILABLE, 0);
+                blocker = blockerWithoutRoom();
+                if (blocker == null) {
+                    handedOff = true;
+                    publishMapped(mappedItem);
+                    return;
                 }
-                return;
+                if (heldByAnotherPublisher()) {
+                    // nested in another publisher's dispatch: waiting would hold that lock for the deadline (finding 1)
+                    String nested = "publish nested inside a publisher's dispatch";
+                    noteDowngrade(nested);
+                    currentDowngrade = nested;
+                    try {
+                        handedOff = true;
+                        publishMapped(mappedItem);
+                    } finally {
+                        currentDowngrade = null;
+                    }
+                    return;
+                }
+                if (closing) {
+                    throw refuse(mappedItem, blocker, PublishRefusedException.Reason.SHUTDOWN, 0);
+                }
+                // Only waiting publishes allocate a snapshot. It survives unsubscribe so a terminal target cannot vanish
+                // from admission evidence while this producer waits. Ordinary unsubscribe retains #79 semantics.
+                admissionTargets = new java.util.ArrayList<>();
+                retainCurrentTargets(admissionTargets);
+            } catch (Throwable failure) {
+                if (!handedOff) releaseUncommitted(mappedItem, failure);
+                throw failure;
             }
-            if (closing) {
-                throw refuse(mappedItem, blocker, PublishRefusedException.Reason.SHUTDOWN, 0);
-            }
-            // Only waiting publishes allocate a snapshot. It survives unsubscribe so a terminal target cannot vanish
-            // from admission evidence while this producer waits. Ordinary unsubscribe retains #79 semantics.
-            admissionTargets = new java.util.ArrayList<>();
-            retainCurrentTargets(admissionTargets);
         }
-        awaitRoomThenPublish(itemToPublish, mappedItem, blocker, admissionTargets);
+        awaitRoomThenPublish(mappedItem, blocker, admissionTargets);
     }
 
     /** Count a downgraded publish (one that would have waited) and warn once per publisher. Under the lock. */
@@ -1670,11 +1763,18 @@ public class EventToQueuePublisher<T> {
     /** Publish on a thread that may not wait: blocking queues use the drop policy for this publish, counted. */
     private void publishDowngraded(T itemToPublish, String downgrade) {
         // counted only when the publish would have had to wait: a blocking queue lacks room (review finding 4)
-        if (blockerWithoutRoom() == null) {
+        boolean blocked;
+        try {
+            blocked = blockerWithoutRoom() != null;
+            if (blocked) noteDowngrade(downgrade);
+        } catch (Throwable failure) {
+            if (itemToPublish instanceof Mapped mapped) releaseUncommitted(mapped.value, failure);
+            throw failure;
+        }
+        if (!blocked) {
             publishSerialised(itemToPublish);
             return;
         }
-        noteDowngrade(downgrade);
         currentDowngrade = downgrade;
         try {
             publishSerialised(itemToPublish);
@@ -1686,81 +1786,88 @@ public class EventToQueuePublisher<T> {
     /**
      * Wait, without the publish lock, until every blocking queue has room, then publish; or refuse at the deadline, or
      * at once when the publisher closes. Owns the publisher's reference to a pooled item throughout: publishMapped
-     * releases it on success, refuse on refusal, so it is released exactly once.
+     * takes it at commit; otherwise the admission guard releases it exactly once.
      */
-    private void awaitRoomThenPublish(Object itemToPublish, Object mappedItem, NamedQueue blocker,
+    private void awaitRoomThenPublish(Object mappedItem, NamedQueue blocker,
                                       java.util.List<AdmissionTarget> admissionTargets) {
-        long start = System.nanoTime();
-        long deadlineNanos;
-        long spinNanos;
-        synchronized (publishLock) {
-            OverloadSettings settings = settingsOf(blocker);
-            deadlineNanos = settings.blockDeadlineNanos();
-            spinNanos = Math.min(settings.spinBoundNanos(), deadlineNanos);
-        }
-        Thread self = Thread.currentThread();
-        waiters.add(self);
+        boolean handedOff = false;
         try {
-            int epochSeen = targetsEpoch.get();
-            boolean firstValidation = true; // include targets that joined before waiter registration
-            while (true) {
-                long now = System.nanoTime();
-                long waited = now - start;
-                boolean timedOut = waited >= deadlineNanos;
-                // re-evaluate under the lock when there may be room, the targets changed, closing, or at the deadline
-                boolean interrupted = self.isInterrupted();
-                if (firstValidation || cancelledTarget(admissionTargets) != null || closing || timedOut || interrupted || epochSeen != targetsEpoch.get()
-                        || blocker.targetQueue().remainingCapacity() > 0 || !targetQueues.contains(blocker)) {
-                    firstValidation = false;
-                    epochSeen = targetsEpoch.get();
-                    yieldToSubscriberChanges();
-                    synchronized (publishLock) {
-                        retainCurrentTargets(admissionTargets);
-                        NamedQueue current = blockingTargets == 0 ? null : blockerWithoutRoom();
-                        // terminal cancellation wins over room that appeared meanwhile: a waiting publish is refused
-                        // at shutdown or on interrupt, attributed to its last blocker even if that queue has gone
-                        // (external review of d9eec79, finding 3)
-                        NamedQueue attribution = current != null ? current : blocker;
-                        // re-read inside the lock: an interrupt that arrived while this thread acquired the monitor
-                        // still cancels (review of a6f9c62, finding C)
-                        interrupted = interrupted || self.isInterrupted();
-                        if (closing) {
-                            throw refuse(mappedItem, attribution, PublishRefusedException.Reason.SHUTDOWN, waited);
-                        }
-                        if (interrupted) {
-                            // the interrupt stays set for the caller
-                            throw refuse(mappedItem, attribution, PublishRefusedException.Reason.INTERRUPTED, waited);
-                        }
-                        AdmissionTarget cancelled = cancelledTarget(admissionTargets);
-                        if (cancelled != null) {
-                            throw refuse(mappedItem, cancelled.queue(), PublishRefusedException.Reason.TARGET_UNAVAILABLE,
-                                    waited, cancelled.binding());
-                        }
-                        if (current == null) {
-                            publishMapped(itemToPublish, mappedItem);
-                            onWaited(blocker, System.nanoTime() - start);
-                            return;
-                        }
-                        blocker = current;
-                        // the blocker may now be another group's queue, or the policy may have changed: re-read its
-                        // deadline and spin bound (review finding 9)
-                        OverloadSettings settings = settingsOf(current);
-                        deadlineNanos = settings.blocks() ? settings.blockDeadlineNanos() : deadlineNanos;
-                        spinNanos = Math.min(settings.spinBoundNanos(), deadlineNanos);
-                        timedOut = waited >= deadlineNanos;
-                        if (timedOut) {
-                            throw refuse(mappedItem, current, PublishRefusedException.Reason.DEADLINE, waited);
+            long start = System.nanoTime();
+            long deadlineNanos;
+            long spinNanos;
+            synchronized (publishLock) {
+                OverloadSettings settings = settingsOf(blocker);
+                deadlineNanos = settings.blockDeadlineNanos();
+                spinNanos = Math.min(settings.spinBoundNanos(), deadlineNanos);
+            }
+            Thread self = Thread.currentThread();
+            waiters.add(self);
+            try {
+                int epochSeen = targetsEpoch.get();
+                boolean firstValidation = true; // include targets that joined before waiter registration
+                while (true) {
+                    long now = System.nanoTime();
+                    long waited = now - start;
+                    boolean timedOut = waited >= deadlineNanos;
+                    // re-evaluate under the lock when there may be room, the targets changed, closing, or at the deadline
+                    boolean interrupted = self.isInterrupted();
+                    if (firstValidation || cancelledTarget(admissionTargets) != null || closing || timedOut || interrupted || epochSeen != targetsEpoch.get()
+                            || blocker.targetQueue().remainingCapacity() > 0 || !targetQueues.contains(blocker)) {
+                        firstValidation = false;
+                        epochSeen = targetsEpoch.get();
+                        yieldToSubscriberChanges();
+                        synchronized (publishLock) {
+                            retainCurrentTargets(admissionTargets);
+                            NamedQueue current = blockingTargets == 0 ? null : blockerWithoutRoom();
+                            // terminal cancellation wins over room that appeared meanwhile: a waiting publish is refused
+                            // at shutdown or on interrupt, attributed to its last blocker even if that queue has gone
+                            // (external review of d9eec79, finding 3)
+                            NamedQueue attribution = current != null ? current : blocker;
+                            // re-read inside the lock: an interrupt that arrived while this thread acquired the monitor
+                            // still cancels (review of a6f9c62, finding C)
+                            interrupted = interrupted || self.isInterrupted();
+                            if (closing) {
+                                throw refuse(mappedItem, attribution, PublishRefusedException.Reason.SHUTDOWN, waited);
+                            }
+                            if (interrupted) {
+                                // the interrupt stays set for the caller
+                                throw refuse(mappedItem, attribution, PublishRefusedException.Reason.INTERRUPTED, waited);
+                            }
+                            AdmissionTarget cancelled = cancelledTarget(admissionTargets);
+                            if (cancelled != null) {
+                                throw refuse(mappedItem, cancelled.queue(), PublishRefusedException.Reason.TARGET_UNAVAILABLE,
+                                        waited, cancelled.binding());
+                            }
+                            if (current == null) {
+                                handedOff = true;
+                                publishMapped(mappedItem);
+                                onWaited(blocker, System.nanoTime() - start);
+                                return;
+                            }
+                            blocker = current;
+                            // the blocker may now be another group's queue, or the policy may have changed: re-read its
+                            // deadline and spin bound (review finding 9)
+                            OverloadSettings settings = settingsOf(current);
+                            deadlineNanos = settings.blocks() ? settings.blockDeadlineNanos() : deadlineNanos;
+                            spinNanos = Math.min(settings.spinBoundNanos(), deadlineNanos);
+                            timedOut = waited >= deadlineNanos;
+                            if (timedOut) {
+                                throw refuse(mappedItem, current, PublishRefusedException.Reason.DEADLINE, waited);
+                            }
                         }
                     }
+                    if (waited < spinNanos) {
+                        Thread.onSpinWait();
+                    } else {
+                        LockSupport.parkNanos(this, Math.max(1, Math.min(maxParkNanos, deadlineNanos - waited)));
+                    }
                 }
-                if (waited < spinNanos) {
-                    Thread.onSpinWait();
-                } else {
-                    LockSupport.parkNanos(this, Math.max(1, Math.min(maxParkNanos, deadlineNanos - waited)));
-                }
+            } finally {
+                waiters.remove(self);
             }
-        } finally {
-            waiters.remove(self);
+        } catch (Throwable failure) {
+            if (!handedOff) releaseUncommitted(mappedItem, failure);
+            throw failure;
         }
     }
 
@@ -1797,6 +1904,10 @@ public class EventToQueuePublisher<T> {
     public void bindContainment(String queueName, java.util.function.BooleanSupplier unavailable,
                                 java.util.function.LongSupplier fenceVersion) {
         synchronized (publishLock) {
+            if (committing) {
+                deferSubscription(() -> bindContainment(queueName, unavailable, fenceVersion));
+                return;
+            }
             queueDrops.forEach((q, b) -> {
                 if (q.name().equals(queueName)) {
                     b.unavailable = unavailable;
@@ -1860,8 +1971,7 @@ public class EventToQueuePublisher<T> {
     }
 
     /**
-     * Count a refusal and release the publisher's reference to a pooled item (no queue holds it, so it goes back to
-     * its pool), then return the exception for the caller. The item must not be published again.
+     * Count and describe a refusal. The enclosing admission guard owns cleanup, including failed diagnostics.
      */
     private PublishRefusedException refuse(Object mappedItem, NamedQueue queue, PublishRefusedException.Reason reason,
                                            long waitedNanos) {
@@ -1870,12 +1980,7 @@ public class EventToQueuePublisher<T> {
 
     private PublishRefusedException refuse(Object mappedItem, NamedQueue queue, PublishRefusedException.Reason reason,
                                            long waitedNanos, QueueDrops originalBinding) {
-        String description;
-        try {
-            description = String.valueOf(mappedItem);
-        } catch (Throwable t) {
-            description = mappedItem.getClass().getName() + " (toString failed: " + t + ")";
-        }
+        String description = mappedItem.getClass().getName();
         long refusalsForQueue;
         long refusalsForFeed;
         com.telamin.mongoose.control.event.EvidenceStatus evidence;
@@ -1899,52 +2004,66 @@ public class EventToQueuePublisher<T> {
             log.warning("feed " + name + ": first refused publish for queue " + queue.name() + " (" + reason
                     + ", waited ~" + (waitedNanos / 1_000_000) + " ms); later refusals are counted in refusedCount()");
         }
-        PoolTracker<?> publisherRef = trackerOf(mappedItem);
-        if (publisherRef != null) {
-            publisherRef.releaseReference();
-        }
         return new PublishRefusedException(name, queue.name(), reason, waitedNanos, description, evidence);
     }
 
     /** Commit and dispatch an already mapped item: sequence number, journal, event log, offers. Under the lock. */
-    private void publishMapped(Object itemToPublish, Object mappedItem) {
-        publishMapped(itemToPublish, mappedItem, false, null);
-    }
-
-    /** As {@link #publishMapped(Object, Object)}, acknowledging a positioned item at {@code position}. */
-    private void publishMapped(Object itemToPublish, Object mappedItem, boolean positioned, Object position) {
+    private void publishMapped(Object mappedItem) {
         // On a feed with a blocking queue, the room checked for this item is reserved until its offers are done: a
         // publish into this feed from code run during the commit (the journal codec or append, an error listener, an
         // item's toString) is deferred until the commit completes (external review of d9eec79, finding 1)
         // a feed with positions reserves too: a publish nested in the commit (codec, error listener, toString) must not
         // number and dispatch an item between this item's position and its dispatch (review: nested publish)
-        boolean reserve = (blockingTargets > 0 || committer != null) && !committing;
+        boolean reserve = (blockingTargets > 0 || committer != null || cacheEventLog) && !committing;
         if (!reserve) {
-            commit(itemToPublish, mappedItem, positioned, position);
+            commit(mappedItem, false, null);
             return;
         }
         committing = true;
-        boolean committed = false;
+        Throwable primary = null;
         try {
-            commit(itemToPublish, mappedItem, positioned, position);
-            committed = true;
+            commit(mappedItem, false, null);
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
         } finally {
-            committing = false;
-            if (!committed && !drainingDeferred) {
-                // the commit failed: operations deferred during it are not run; their pooled references are released
-                discardDeferred();
-            }
-        }
-        if (!drainingDeferred) {
-            drainDeferred();
+            finishReservation(primary);
         }
     }
 
+    /** Only the outermost drain runs nested operations, or releases them after failure. */
+    private void finishReservation(Throwable failure) {
+        committing = false;
+        if (drainingDeferred || deferredDuringCommit.isEmpty()) return;
+        if (failure == null) drainDeferred();
+        else discardDeferred(failure);
+    }
+
     /** Drop every queued deferred operation, releasing each pooled item's handed-over reference exactly once. */
-    private void discardDeferred() {
-        Deferred left;
-        while ((left = deferredDuringCommit.pollFirst()) != null) {
-            if (left.item() != null && left.kind() != DeferredKind.REPLAY) releaseUnpublished(left.item());
+    private void discardDeferred(Throwable primary) {
+        if (deferredDuringCommit.isEmpty()) return;
+        // A reset hook may publish into this feed. Isolate the failed batch
+        // before releasing anything: that publish must never drain aborted work.
+        var aborted = deferredDuringCommit;
+        deferredDuringCommit = new java.util.ArrayDeque<>();
+        boolean wasDraining = drainingDeferred;
+        drainingDeferred = false;
+        try {
+            Deferred left;
+            while ((left = aborted.pollFirst()) != null) {
+                if (left.kind() == DeferredKind.SUBSCRIPTION) {
+                    // Membership changes stand even if the publication failed.
+                    try {
+                        ((Runnable) left.item()).run();
+                    } catch (Throwable failure) {
+                        suppressCleanup(primary, failure);
+                    }
+                } else if (left.kind() != DeferredKind.REPLAY) {
+                    releaseUncommitted(left.item() instanceof Mapped m ? m.value : left.item(), primary);
+                }
+            }
+        } finally {
+            drainingDeferred = wasDraining;
         }
     }
 
@@ -1963,7 +2082,7 @@ public class EventToQueuePublisher<T> {
                 runDeferred(next);
             }
         } catch (Throwable failed) {
-            discardDeferred();
+            discardDeferred(failed);
             throw failed;
         } finally {
             drainingDeferred = false;
@@ -1974,17 +2093,22 @@ public class EventToQueuePublisher<T> {
     @SuppressWarnings("unchecked")
     private void runDeferred(Deferred op) {
         switch (op.kind()) {
+            case SUBSCRIPTION -> ((Runnable) op.item()).run();
             case PUBLISH -> {
                 if (blockingTargets == 0) publishSerialised((T) op.item());
                 else publishDowngraded((T) op.item(), "publish nested inside a publisher's dispatch");
             }
             case PUBLISH_OR_CACHE -> {
-                if (!startComplete) cacheSerialised((T) op.item(), false, null);
+                if (!startComplete) cacheSerialised((T) op.item(), false, null, true);
                 else if (blockingTargets == 0) publishSerialised((T) op.item());
                 else publishDowngraded((T) op.item(), "publish nested inside a publisher's dispatch");
             }
-            case CACHE -> cachePositioned((T) op.item(), op.positioned(), op.position());
-            case REPLAY -> replaySerialised((ReplayRecord) op.item());
+            case CACHE -> cachePositioned((T) op.item(), op.positioned(), op.position(), true);
+            case REPLAY -> {
+                ReplayRecord record = (ReplayRecord) op.item();
+                rejectPooledReplay(record); // a deferred mutable record may have changed
+                replaySerialised(record);
+            }
             case START_COMPLETE -> {
                 warnCacheReplayOnBlockingFeed();
                 dispatchCachedEventLogSerialised();
@@ -2002,50 +2126,80 @@ public class EventToQueuePublisher<T> {
         }
     }
 
-    private void commit(Object itemToPublish, Object mappedItem, boolean positioned, Object position) {
-        publishCounter.increment();
-        sequenceNumber++;
-        if (positioned) {
-            pendingAcks.add(sequenceNumber, position);
-        } else {
-            position = null;
-        }
-        journalItem(mappedItem, sequenceNumber);
-
-        if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber + " publish:" + itemToPublish);
-        }
-
-        // the publisher's own reference to a pooled item (the one acquire handed over), held until every queue holds
-        // its own: released first, the first consumer to finish could return it to the pool while it was still being
-        // offered to the next queue (#54). Released last, it returns the item when no queue took it
+    private void commit(Object mappedItem, boolean positioned, Object position) {
         PoolTracker<?> publisherRef = trackerOf(mappedItem);
+        Throwable primary = null;
         try {
+            publishCounter.increment();
+            sequenceNumber++;
+            if (positioned) {
+                pendingAcks.add(sequenceNumber, position);
+            } else {
+                position = null;
+            }
+            journalItem(mappedItem, sequenceNumber);
             if (cacheEventLog) {
                 // a publish dispatches what was cached first, whatever the policy (a tryPublish flushed it already)
                 dispatchCached(CacheFlush.ALL);
                 if (!startComplete || retainEventLogAfterStart) {
-                    // Store a detached snapshot in the cache to avoid retaining pooled instances: the cache holds no
-                    // reference
-                    Object cachedData = (mappedItem instanceof PoolAware)
-                            ? String.valueOf(mappedItem)
-                            : mappedItem;
-                    NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
-                            .data(cachedData)
-                            .sequenceNumber(sequenceNumber);
-                    eventLog.add(namedFeedEvent);
-                    eventLogPositions.add(position);
-                    // dispatched below, so never replayed from the log
-                    cacheReadPointer = eventLog.size();
+                    retainPublished(mappedItem, publisherRef, position);
                 }
             }
 
             dispatch(mappedItem, sequenceNumber, position);
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
         } finally {
-            if (publisherRef != null) {
-                publisherRef.releaseReference();
+            if (publisherRef != null) releaseReference(publisherRef, primary);
+        }
+    }
+
+    private void retainPublished(Object mappedItem, PoolTracker<?> owner, Object position) {
+        Object data = mappedItem;
+        if (owner != null) {
+            // The queue still needs the live borrow. Never detach it or use
+            // diagnostic formatting as a substitute for a snapshot.
+            try {
+                data = mappedItem instanceof RetentionCopy copy ? copy.copyForRetention() : null;
+                if (data == null || PoolReferences.payload(data) != null) {
+                    throw new IllegalArgumentException("Independent unpooled snapshot required");
+                }
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable failure) {
+                com.telamin.mongoose.service.error.ErrorReporting.report(
+                        "EventToQueuePublisher:" + name, "Pooled event not retained: seq=" + sequenceNumber,
+                        failure, com.telamin.mongoose.service.error.ErrorEvent.Severity.WARNING);
+                return;
             }
         }
+        eventLog.add(new NamedFeedEventImpl<>(name).data(data).sequenceNumber(sequenceNumber));
+        eventLogPositions.add(position);
+        cacheReadPointer = eventLog.size(); // dispatched live, never replay from the log
+    }
+
+    private static void releaseUncommitted(Object item, Throwable primary) {
+        try {
+            PoolTracker<?> tracker = trackerOf(item);
+            if (tracker != null) releaseReference(tracker, primary);
+        } catch (Throwable cleanup) {
+            suppressCleanup(primary, cleanup);
+        }
+    }
+
+    /** Preserve the first failure, even if release throws a VM error. Never retry a failed release. */
+    private static void releaseReference(PoolTracker<?> tracker, Throwable primary) {
+        try {
+            tracker.releaseReference();
+        } catch (Throwable cleanup) {
+            if (primary == null) throw cleanup;
+            suppressCleanup(primary, cleanup);
+        }
+    }
+
+    private static void suppressCleanup(Throwable primary, Throwable cleanup) {
+        if (cleanup != primary) primary.addSuppressed(cleanup);
     }
 
     /**
@@ -2054,8 +2208,46 @@ public class EventToQueuePublisher<T> {
      * an item after the replay (it would wait for the next publish) or publish one before it.
      */
     public void publishOrCache(T item) {
+        publishOrCache(item, false);
+    }
+
+    /**
+     * As publishOrCache, for a source that already owns a queued input. If a pre-start
+     * cache cannot detach it, return the mapped, still-owned head instead of throwing
+     * or releasing it. Publish that head after startup before polling another input,
+     * or close it on shutdown. A null result means the item was taken.
+     */
+    public PendingPublication publishOrCacheQueued(T item) {
+        return publishOrCache(item, true);
+    }
+
+    /** Single-owner startup handoff. Only allocated when detachment was refused. */
+    public final class PendingPublication implements AutoCloseable {
+        private Mapped mapped = new Mapped();
+
+        private PendingPublication(Object value) {
+            mapped.value = value;
+        }
+
+        @SuppressWarnings("unchecked")
+        public void publish() {
+            if (mapped == null) throw new IllegalStateException("Startup head already consumed");
+            var ready = mapped;
+            mapped = null;
+            EventToQueuePublisher.this.publish((T) ready);
+        }
+
+        @Override public void close() {
+            if (mapped == null) return;
+            var abandoned = mapped;
+            mapped = null;
+            trackerOf(abandoned.value).releaseReference();
+        }
+    }
+
+    private PendingPublication publishOrCache(T item, boolean queued) {
         if (item == null) {
-            return;
+            return null;
         }
         yieldToSubscriberChanges();
         synchronized (publishLock) {
@@ -2063,18 +2255,18 @@ public class EventToQueuePublisher<T> {
                 // a cached item would be flushed by the commit in progress, ahead of the item it reserved room for
                 // (review of a6f9c62, finding A): deferred until that commit completes
                 defer(DeferredKind.PUBLISH_OR_CACHE, item);
-                return;
+                return null;
             }
             if (!startComplete) {
-                cacheSerialised(item, false, null);
-                return;
+                return cacheSerialised(item, false, null, false, queued);
             }
             if (blockingTargets == 0) {
                 publishSerialised(item);
-                return;
+                return null;
             }
         }
         publishWithOverload(item);
+        return null;
     }
 
     public void cache(T itemToCache) {
@@ -2088,62 +2280,72 @@ public class EventToQueuePublisher<T> {
                 defer(DeferredKind.CACHE, itemToCache);
                 return;
             }
-            cacheSerialised(itemToCache, false, null);
+            cacheSerialised(itemToCache, false, null, false);
         }
     }
 
     /** Cache one item, tracking {@code position} when {@code positioned}. Under the lock; see {@link #cachePositioned}. */
-    private void cacheSerialised(T itemToCache, boolean positioned, Object position) {
+    private void cacheSerialised(T itemToCache, boolean positioned, Object position, boolean deferred) {
+        cacheSerialised(itemToCache, positioned, position, deferred, false);
+    }
 
+    private PendingPublication cacheSerialised(T itemToCache, boolean positioned, Object position,
+                                               boolean deferred, boolean queued) {
+        PoolTracker<?> input = trackerOf(itemToCache);
         Object mappedItem = mapItemSafely(itemToCache, "cache");
         if (mappedItem == null) {
             if (positioned) pendingAcks.addDone(sequenceNumber, position);
-            return;
+            return null;
         }
 
-        if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber + " publish:" + itemToCache);
-        }
-        sequenceNumber++;
-        if (positioned) {
-            pendingAcks.add(sequenceNumber, position);
-        } else {
-            position = null;
-        }
-        journalItem(mappedItem, sequenceNumber);
-        if (!cacheEventLog && positioned) {
-            // nothing will ever hold it: due as soon as what was published before it is
-            pendingAcks.dispatched(sequenceNumber, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
-        }
-        if (cacheEventLog) {
-            // For explicit cache without publish, detach from pool and store the original instance
-            PoolTracker<?> tracker = trackerOf(mappedItem);
-            if (tracker != null) {
-                tracker.removeFromPool();
+        PoolTracker<?> owner = trackerOf(mappedItem);
+        boolean retain = cacheEventLog;
+        if (retain && owner != null) {
+            // Refuse before numbering or journalling. Never retry cleanup after
+            // replacement failure: detach may already have permanently succeeded.
+            if (!owner.detach(owner.stamp())) {
+                if (queued) return new PendingPublication(mappedItem);
+                var refusal = new IllegalStateException("Detach requires sole ownership and a safe replacement");
+                if (deferred || owner != input) releaseReference(owner, refusal);
+                throw refusal;
             }
-            NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
-                    .data(mappedItem)
-                    .sequenceNumber(sequenceNumber);
-            eventLog.add(namedFeedEvent);
-            eventLogPositions.add(position);
-        } else {
-            // nothing holds the item (no event log, no dispatch): drop the reference handed over with it
-            PoolTracker<?> tracker = trackerOf(mappedItem);
-            if (tracker != null) {
-                tracker.releaseReference();
+        }
+        Throwable primary = null;
+        try {
+            sequenceNumber++;
+            if (positioned) pendingAcks.add(sequenceNumber, position);
+            else position = null;
+            journalItem(mappedItem, sequenceNumber);
+            if (retain) {
+                eventLog.add(new NamedFeedEventImpl<>(name).data(mappedItem).sequenceNumber(sequenceNumber));
+                eventLogPositions.add(position);
+            } else if (positioned) {
+                pendingAcks.dispatched(sequenceNumber, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
             }
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            if (!retain && owner != null) releaseReference(owner, primary);
+        }
+        return null;
+    }
+
+    private static void rejectPooledReplay(ReplayRecord record) {
+        if (PoolReferences.payload(record) != null) {
+            throw new IllegalArgumentException("Replay cannot transfer pooled payloads");
         }
     }
 
-    /** Legacy synthetic replay publication: one offer per target, no spin/retry; failed offers count as drops. */
+    /** Synthetic replay carries no pool references. Pooled inputs remain the caller's. */
     public void publishReplay(ReplayRecord record) {
         if (record == null) {
             log.fine("itemToPublish is null");
             return;
         }
-        if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " publish:" + record);
-        }
+        rejectPooledReplay(record);
+        record = (ReplayRecord) PoolReferences.snapshot(record);
+        rejectPooledReplay(record);
 
         yieldToSubscriberChanges();
         synchronized (publishLock) {
@@ -2159,7 +2361,11 @@ public class EventToQueuePublisher<T> {
         for (int i = 0, targetQueuesSize = targetQueues.size(); i < targetQueuesSize; i++) {
             NamedQueue namedQueue = targetQueues.get(i);
             OneToOneConcurrentArrayQueue<Object> targetQueue = namedQueue.targetQueue();
-            if (!targetQueue.offer(record)) recordDrop(namedQueue, -1, "replay offer full; no retry");
+            // A raw queue can own a pooled ReplayRecord. Synthetic replay
+            // owns none: isolate its envelope from mutation by other readers.
+            ReplayRecord copy = (ReplayRecord) PoolReferences.snapshot(record);
+            rejectPooledReplay(copy);
+            if (!targetQueue.offer(copy)) recordDrop(namedQueue, -1, "replay offer full; no retry");
             if (log.isLoggable(Level.FINE)) {
                 log.fine("queue:" + namedQueue.name() + " size:" + targetQueue.size());
             }
@@ -2266,42 +2472,59 @@ public class EventToQueuePublisher<T> {
     }
 
     private Object mapItemSafely(T item, String context) {
+        if (item instanceof Mapped done) return done.value;
+        if (item instanceof ReplayRecord replay) rejectPooledReplay(replay);
+        PoolTracker<?> input = trackerOf(item);
+        Function<T, ?> mapper = dataMapper;
+        Object mapped;
+        PoolTracker<?> output;
         try {
-            Object mapped = dataMapper.apply(item);
-            if (mapped == null) {
-                log.fine("mappedItem is null");
+            mapped = mapper.apply(item);
+            output = trackerOf(mapped);
+        } catch (Throwable failure) {
+            if (input != null) {
+                try {
+                    input.releaseReference();
+                } catch (Throwable cleanup) {
+                    if (cleanup instanceof VirtualMachineError fatal && !(failure instanceof VirtualMachineError)) {
+                        suppressCleanup(fatal, failure);
+                        throw fatal;
+                    }
+                    suppressCleanup(failure, cleanup);
+                }
             }
-            if (item != mapped && (item instanceof PoolAware poolAware)) {
-                // the input is not published (its mapping is, or nothing is): drop the reference handed over with it
-                poolAware.getPoolTracker().releaseReference();
-            }
-            return mapped;
-        } catch (Throwable t) {
-            // the input is not published: drop the reference handed over with it, or a pooled input leaks and the
-            // pool runs dry (review of #63)
-            releaseUnpublished(item);
-            log.severe("data mapping (" + context + ") failed: publisher=" + name + ", nextSequenceNumber=" + (sequenceNumber + 1) + ", item=" + item + ", error=" + t);
+            if (failure instanceof VirtualMachineError fatal) throw fatal;
+            String why = "data mapping failed for " + context + ": nextSeq=" + (sequenceNumber + 1);
+            log.severe(why + ", publisher=" + name + ", errorClass=" + failure.getClass().getName());
             com.telamin.mongoose.service.error.ErrorReporting.report(
-                    "EventToQueuePublisher:" + name,
-                    "data mapping failed for " + context + ": nextSeq=" + (sequenceNumber + 1) + ", item=" + item,
-                    t,
+                    "EventToQueuePublisher:" + name, why, failure,
                     com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
             return null;
         }
-    }
-
-    /** Releases the reference handed over with a pooled item that is not published; a failed release is reported. */
-    private void releaseUnpublished(Object item) {
-        if (item instanceof PoolAware poolAware) {
+        if (input != null && input == output && item != mapped
+                && !(mapper instanceof OwnershipTransferringMapper<?, ?>)) {
+            throw new IllegalArgumentException("Wrapping a pooled input requires an OwnershipTransferringMapper");
+        }
+        // Snapshot before releasing the input: its reset hook can mutate the
+        // mapper's output wrapper. Keep the captured owner for failed cleanup.
+        Object stable;
+        try {
+            if (mapped instanceof ReplayRecord replay) rejectPooledReplay(replay);
+            stable = PoolReferences.snapshot(mapped);
+            if (trackerOf(stable) != output) throw new IllegalArgumentException("Unstable mapped event");
+        } catch (Throwable failure) {
+            if (output != null && output != input) releaseReference(output, failure);
+            throw failure;
+        }
+        if (input != null && input != output) {
             try {
-                poolAware.getPoolTracker().releaseReference();
-            } catch (Throwable releaseFailed) {
-                log.severe("pooled item reference release failed: publisher=" + name + ", error=" + releaseFailed);
-                com.telamin.mongoose.service.error.ErrorReporting.report("EventToQueuePublisher:" + name,
-                        "pooled item reference release failed", releaseFailed,
-                        com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+                input.releaseReference();
+            } catch (Throwable failure) {
+                if (output != null) releaseReference(output, failure);
+                throw failure;
             }
         }
+        return stable;
     }
 
     /**
@@ -2323,8 +2546,9 @@ public class EventToQueuePublisher<T> {
             // never out of publish: from a feed agent it would reach the default error handler, which exits the process
             // (#47 re-review B). The feed stops journalling; its items still carry their numbers, so a replay of the
             // recording stops at the first missing one ("the journal holds no ..."), naming the gap, never joining across it
-            journalBroken = String.valueOf(failed);
-            String why = "replay journal of feed " + name + " stopped at item #" + seq + " (" + mappedItem + "): " + failed;
+            if (failed instanceof VirtualMachineError fatal) throw fatal;
+            journalBroken = failed.getClass().getName();
+            String why = "replay journal of feed " + name + " stopped at item #" + seq + " (" + mappedItem.getClass().getName() + "): " + journalBroken;
             log.severe(why);
             com.telamin.mongoose.service.error.ErrorReporting.report("EventToQueuePublisher:" + name, why, failed,
                     com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
@@ -2384,12 +2608,13 @@ public class EventToQueuePublisher<T> {
         for (int i = 0, targetQueuesSize = targetQueues.size(); i < targetQueuesSize; i++) {
             NamedQueue namedQueue = targetQueues.get(i);
             OneToOneConcurrentArrayQueue<Object> targetQueue = namedQueue.targetQueue();
+            Object delivery = PoolReferences.snapshot(mappedItem);
             Object queued = switch (eventWrapStrategy) {
                 case SUBSCRIPTION_NOWRAP, BROADCAST_NOWRAP ->
-                        journal == null ? mappedItem : new JournalledItem(seq, mappedItem);
+                        journal == null ? delivery : new JournalledItem(seq, delivery);
                 //TODO reduce memory pressure by using copy or a recyclable wrapper if needed
                 case SUBSCRIPTION_NAMED_EVENT, BROADCAST_NAMED_EVENT -> new NamedFeedEventImpl<>(name)
-                        .data(mappedItem)
+                        .data(delivery)
                         .sequenceNumber(seq);
             };
             // a positioned item carries its source position to the reader, which exposes it to the processor for the
@@ -2420,6 +2645,7 @@ public class EventToQueuePublisher<T> {
         // retries; the publisher still holds its own, so releasing this one on a drop never returns the item early
         boolean queueRef = false;
         try {
+            // Explicit cache entries are permanently detached. Neither side takes a reference.
             if (tracker != null) {
                 tracker.acquireReference();
                 queueRef = true;
@@ -2448,20 +2674,27 @@ public class EventToQueuePublisher<T> {
                 }
             }
         } catch (Throwable t) {
-            // ensure no queue ref remains on the exception path when the item never reached the queue
-            if (queueRef && !offered) {
-                try {
-                    tracker.releaseReference();
-                } catch (Throwable ignored) {
-                }
+            if (t instanceof VirtualMachineError fatal) {
+                if (queueRef && !offered) releaseReference(tracker, fatal);
+                throw fatal;
             }
-            log.severe("queue write failed: publisher=" + name + ", queue=" + namedQueue.name() + ", seq=" + sequenceNumber + ", item=" + itemToPublish + ", error=" + t);
-            com.telamin.mongoose.service.error.ErrorReporting.report(
-                    "EventToQueuePublisher:" + name,
-                    "queue write failed: queue=" + namedQueue.name() + ", seq=" + sequenceNumber + ", item=" + itemToPublish,
-                    t,
-                    com.telamin.mongoose.service.error.ErrorEvent.Severity.CRITICAL);
-            throw new com.telamin.mongoose.exception.QueuePublishException("Failed to write to queue '" + namedQueue.name() + "' for publisher '" + name + "'", t);
+            QueuePublishException failure = new QueuePublishException(
+                    "Failed to write to queue '" + namedQueue.name() + "' for publisher '" + name + "'", t);
+            // ensure no queue ref remains on the exception path when the item never reached the queue
+            if (queueRef && !offered) releaseReference(tracker, failure);
+            String why = "queue write failed: queue=" + namedQueue.name() + ", seq=" + sequenceNumber;
+            try {
+                log.severe(why + ", publisher=" + name + ", errorClass=" + t.getClass().getName());
+                com.telamin.mongoose.service.error.ErrorReporting.report(
+                        "EventToQueuePublisher:" + name, why, t,
+                        com.telamin.mongoose.service.error.ErrorEvent.Severity.CRITICAL);
+            } catch (VirtualMachineError fatal) {
+                suppressCleanup(fatal, failure);
+                throw fatal;
+            } catch (Throwable reporting) {
+                suppressCleanup(failure, reporting);
+            }
+            throw failure;
         }
         if (logFine && startNs > 1) {
             long delta = System.nanoTime() - startNs;
@@ -2481,25 +2714,6 @@ public class EventToQueuePublisher<T> {
         }
         return spun + "; BLOCK_WITH_DEADLINE not waited: " + (currentDowngrade != null ? currentDowngrade
                 : "cached or replayed item");
-    }
-
-    private PoolTracker<?> trackerOf(Object item) {
-        if (item instanceof PositionedItem positioned) {
-            item = positioned.item();
-        }
-        if (item instanceof JournalledItem journalled) {
-            item = journalled.item();
-        }
-        if (item instanceof PoolAware pa) {
-            return pa.getPoolTracker();
-        }
-        if (item instanceof NamedFeedEvent<?> nfe) {
-            Object data = nfe.data();
-            if (data instanceof PoolAware pa) {
-                return pa.getPoolTracker();
-            }
-        }
-        return null;
     }
 
     /** Current binding's drop count, even when performance counters are disabled; removed bindings are forgotten. */
@@ -2575,6 +2789,10 @@ public class EventToQueuePublisher<T> {
         try {
             wakeWaiters();
             synchronized (publishLock) {
+                if (committing) {
+                    deferSubscription(() -> removeTargetQueueByName(queueName));
+                    return;
+                }
                 targetQueues.removeIf(q -> queueName.equals(q.name()));
                 // a queue no binding uses any more no longer holds acknowledgement back, unless it is a consumer of a
                 // positioned feed with items it was given and did not process: its point is retained, and holds those

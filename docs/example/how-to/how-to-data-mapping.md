@@ -146,18 +146,16 @@ Your processor receives TestEvent produced by the mapper.
 
 ## Using object pooling in mappers
 
-For high-throughput scenarios, your mapping function can reuse objects via the built-in object pooling service. Any
-mapper (Function<In, Out>) can declare a @ServiceRegistered method to receive the ObjectPoolsRegistry and lazily obtain
-a pool.
+Do not release the input in the mapper. The queue publisher handles it, including when the mapper
+throws or filters out the event.
+A distinct pooled output has its own reference: the mapper owns it until it returns the result.
+If building the result fails, release that output once before propagating the error.
 
-Key points:
-
-- Annotate a method with @ServiceRegistered inside your mapper; it will be invoked when the mapper is registered as a service through the feed config.
-- Inject ObjectPoolsRegistry to get or create an ObjectPool<T> for your output type.
-- Acquire from the pool in apply(...), populate fields, and return the pooled instance.
-- Ensure pooled types define a reset method used by the pool to clear state on release.
-
-Example (based on [PoolingDataMapper.java]({{source_root}}/test/java/com/telamin/mongoose/pool/PoolingDataMapper.java)):
+[PoolingDataMapper.java]({{source_root}}/test/java/com/telamin/mongoose/pool/PoolingDataMapper.java)
+uses `acquire()`, which can wait indefinitely. The variant below uses the built-in pool and preloads
+inventory during registration, off the processing thread. It deliberately filters on exhaustion:
+**returning `null` consumes the input, it does not request a retry**. If loss is unacceptable, reserve
+capacity before submitting the input or apply backpressure at the source.
 
 
 ```java
@@ -179,13 +177,20 @@ public class PoolingDataMapper implements Function<PooledMessage, MappedPoolMess
                 MappedPoolMessage.class,
                 MappedPoolMessage::new,
                 MappedPoolMessage::reset);
+        pool.prefill(256); // example budget; size for concurrent outstanding outputs
     }
 
     @Override
     public MappedPoolMessage apply(PooledMessage pooledMessage) {
-        MappedPoolMessage out = pool.acquire();
-        out.setValue(pooledMessage.value);
-        return out; // returned to downstream; pool will reclaim once processing completes
+        MappedPoolMessage out = pool.tryAcquire();
+        if (out == null) return null; // intentional filter, not a pause
+        try {
+            out.setValue(pooledMessage.value);
+            return out; // the publisher takes this reference
+        } catch (RuntimeException | Error failure) {
+            out.getPoolTracker().releaseReference();
+            throw failure;
+        }
     }
 }
 ```
@@ -194,6 +199,10 @@ Notes:
 
 - The second parameter (String name) in the @ServiceRegistered method receives the logical service name, which can help derive pool names if needed.
 - ObjectPoolsRegistry is available by default because the server registers it during boot.
+- To put the **same** pooled input inside a supported wrapper, use `OwnershipTransferringMapper`.
+  An ordinary mapper returning that alias is rejected and the caller still owns the input.
+  Never hide a borrow in a field the publisher cannot inspect.
+- See [pooled event ownership](how-to-object-pool.md) for retention, replay and retry rules.
 
 ## Full example reference
 

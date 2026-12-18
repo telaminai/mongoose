@@ -51,12 +51,21 @@ class ReplayReReviewTest {
     static final String FEED = "feed", GROUP = "processor-agent";
 
     /** A named event with state of its own (N2): it cannot be rebuilt as the base class. */
-    public static class DemoNamedEvent extends NamedFeedEventImpl<String> {
+    public static class DemoNamedEvent extends NamedFeedEventImpl<String>
+            implements com.telamin.mongoose.service.pool.RetentionCopy {
         public int extra;
 
         public DemoNamedEvent(int extra) {
             super("DEMO-inner", "DEMO-topic", 7L, "DEMO-item");
             this.extra = extra;
+        }
+
+        @Override public DemoNamedEvent copyForRetention() {
+            var copy = new DemoNamedEvent(extra);
+            copy.copyFrom(this);
+            copy.setEventFeedName(eventFeedName());
+            copy.setEventTime(getEventTime());
+            return copy;
         }
     }
 

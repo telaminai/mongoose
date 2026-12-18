@@ -4,102 +4,98 @@
  */
 package com.telamin.mongoose.service.pool.impl;
 
-import com.telamin.mongoose.service.pool.ObjectPool;
-import com.telamin.mongoose.service.pool.ObjectPoolsRegistry;
-import com.telamin.mongoose.service.pool.PoolAware;
+import com.telamin.mongoose.service.pool.*;
 
-import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
-/**
- * Shared registry of {@link ObjectPoolManager} instances, one per class.
- * Instance-based to support dependency injection and testing.
- */
+/** First registration wins for a given (class, name). No application callbacks run under the map lock. */
 final class GlobalObjectPool implements ObjectPoolsRegistry {
+    private static final Logger LOG = Logger.getLogger(GlobalObjectPool.class.getName());
+    private final ConcurrentHashMap<Key, ObjectPoolManager<?>> pools = new ConcurrentHashMap<>();
 
-    private final Map<Class<?>, ObjectPool<?>> pools = new ConcurrentHashMap<>();
-
-    public GlobalObjectPool() {
+    private record Key(Class<?> type, String name) {
+        Key {
+            Objects.requireNonNull(type, "type");
+            if (name != null && name.isBlank()) throw new IllegalArgumentException("blank pool name");
+        }
     }
 
-    /**
-     * Get (or create) a pool for the specified type with default capacity and no reset callback.
-     *
-     * @param <T>     The type of objects managed by the pool
-     * @param type    The class of objects to be pooled. Must not be null.
-     * @param factory A supplier that creates new instances when needed. Must not be null.
-     * @return An ObjectPool instance for managing objects of type T
-     */
     @Override
     public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory) {
-        return getOrCreate(type, factory, null, ObjectPoolManager.DEFAULT_CAPACITY);
+        return getOrCreate(type, factory, null);
     }
 
-    /**
-     * Get (or create) a pool for the specified type with default capacity and provided reset callback.
-     *
-     * @param <T>     The type of objects managed by the pool
-     * @param type    The class of objects to be pooled. Must not be null.
-     * @param factory A supplier that creates new instances when needed. Must not be null.
-     * @param reset   Optional callback to reset object state when returning to pool. May be null.
-     * @return An ObjectPool instance for managing objects of type T
-     */
     @Override
     public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory, Consumer<T> reset) {
         return getOrCreate(type, factory, reset, ObjectPoolManager.DEFAULT_CAPACITY);
     }
 
-    /**
-     * Get (or create) a pool for the specified type with provided reset callback and capacity.
-     *
-     * @param <T>      The type of objects managed by the pool
-     * @param type     The class of objects to be pooled. Must not be null.
-     * @param factory  A supplier that creates new instances when needed. Must not be null.
-     * @param reset    Optional callback to reset object state when returning to pool. May be null.
-     * @param capacity Maximum number of objects to keep in the pool. Must be > 0.
-     * @return An ObjectPool instance for managing objects of type T
-     * @throws IllegalArgumentException if capacity is <= 0
-     */
     @Override
-    public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory, Consumer<T> reset, int capacity) {
-        Objects.requireNonNull(type, "type");
-        Objects.requireNonNull(factory, "factory");
-        if (capacity <= 0) throw new IllegalArgumentException("capacity must be > 0");
+    public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory, Consumer<T> reset,
+                                                         int capacity) {
+        return getOrCreate(type, factory, reset, capacity, ObjectPoolManager.defaultPartitions(capacity));
+    }
+
+    @Override
+    public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory, Consumer<T> reset,
+                                                         int capacity, int partitions) {
+        return register(new Key(type, null), new PoolConfig<>(factory, reset, capacity, partitions,
+                0, null, false, ObjectPoolManager.DEFAULT_DIAGNOSTIC_MS));
+    }
+
+    @Override
+    public <T extends PoolAware> ObjectPool<T> getOrCreate(String name, Class<T> type, PoolConfig<T> config) {
+        return register(new Key(type, Objects.requireNonNull(name, "name")), config);
+    }
+
+    private <T extends PoolAware> ObjectPool<T> register(Key key, PoolConfig<T> config) {
+        Objects.requireNonNull(config, "config");
         @SuppressWarnings("unchecked")
-        ObjectPool<T> pool = (ObjectPool<T>) pools.computeIfAbsent(type, k -> new ObjectPoolManager<>(factory, reset, capacity));
+        var pool = (ObjectPoolManager<T>) pools.computeIfAbsent(key, ignored -> new ObjectPoolManager<>(config));
+        if (!pool.matches(config)) {
+            String message = "Conflicting pool configuration for " + key.type().getName()
+                    + (key.name() == null ? "" : " (" + key.name() + ")");
+            if (config.strictRegistration() || Boolean.getBoolean("mongoose.pool.strictRegistration")) {
+                throw new IllegalStateException(message);
+            }
+            if (pool.firstConflict()) LOG.warning(message + "; keeping original settings");
+        }
         return pool;
     }
 
-    /**
-     * Get (or create) a pool for the specified type with provided reset callback, capacity and partitions.
-     *
-     * @param <T>        The type of objects managed by the pool
-     * @param type       The class of objects to be pooled. Must not be null.
-     * @param factory    A supplier that creates new instances when needed. Must not be null.
-     * @param reset      Optional callback to reset object state when returning to pool. May be null.
-     * @param capacity   Maximum number of objects to keep in the pool. Must be > 0.
-     * @param partitions Number of partitions for concurrent access. Must be > 0.
-     * @return An ObjectPool instance for managing objects of type T
-     * @throws IllegalArgumentException if capacity or partitions is <= 0
-     */
-    public <T extends PoolAware> ObjectPool<T> getOrCreate(Class<T> type, Supplier<T> factory, Consumer<T> reset, int capacity, int partitions) {
-        Objects.requireNonNull(type, "type");
-        Objects.requireNonNull(factory, "factory");
-        if (capacity <= 0) throw new IllegalArgumentException("capacity must be > 0");
-        if (partitions <= 0) throw new IllegalArgumentException("partitions must be > 0");
-        @SuppressWarnings("unchecked")
-        ObjectPool<T> pool = (ObjectPool<T>) pools.computeIfAbsent(type, k -> new ObjectPoolManager<>(factory, reset, capacity, partitions));
-        return pool;
+    @Override
+    public Optional<PoolSettings> effectiveSettings(Class<?> type) {
+        return settings(new Key(type, null));
     }
 
-    /**
-     * For tests/maintenance: remove a pool.
-     */
+    @Override
+    public Optional<PoolSettings> effectiveSettings(Class<?> type, String name) {
+        return settings(new Key(type, Objects.requireNonNull(name, "name")));
+    }
+
+    private Optional<PoolSettings> settings(Key key) {
+        return Optional.ofNullable(pools.get(key)).map(ObjectPoolManager::settings);
+    }
+
     @Override
     public void remove(Class<?> type) {
-        pools.remove(type);
+        remove(new Key(type, null));
+    }
+
+    @Override
+    public void remove(Class<?> type, String name) {
+        remove(new Key(type, Objects.requireNonNull(name, "name")));
+    }
+
+    private void remove(Key key) {
+        pools.computeIfPresent(key, (ignored, pool) -> {
+            pool.close();
+            return null;
+        });
     }
 }

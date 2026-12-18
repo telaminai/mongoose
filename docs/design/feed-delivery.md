@@ -154,6 +154,11 @@ state and need a handoff queue back to the source; rejected.
   this fix the nested item was numbered and dispatched between the outer item's position and its dispatch, and the
   window marked the outer item done with no condition (`aPublishNestedInAPositionedCommitDoesNotAcknowledgeTheOuterItem`).
   The window itself now never marks an entry done on an out-of-order dispatch: it leaves it holding.
+  Live `tryPublish` reserves room **before mapping**, including input reset hooks and envelope copies.
+  Adding or removing a subscriber from a callback, and binding its checkpoint, take effect after the
+  reserved delivery and its acknowledgement snapshot. A reader closed by the same callback discards its
+  backlog after removal; discarded entries do not count as processed. A nested push can still drop under its own policy;
+  it cannot take the last reserved slot (`PooledSnapshotTest`).
 - *A positioned cache* (`cache(item, position)`, and `tryPublish` before the start completes: a file source's cached
   startup) is reserved the same way (independent review R2). The data mapper and the journal codec it runs are inside
   the reservation: a nested `tryPublish` is told to retry, any other producer operation (a push publish, another

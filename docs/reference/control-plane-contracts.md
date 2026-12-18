@@ -977,7 +977,7 @@ cumulative drop counter, with no recovery and no `overload.clear`.
     during the commit is deferred until the commit completes.
   - If there is still no room at the deadline, or when the server begins to stop, the publish throws
     `PublishRefusedException`. No queue holds the item and no sequence number is used.
-  - A refused pooled item is back in its pool, already reset: copy the payload before publishing if you may retry.
+  - Refusal consumes the submitted pool reference. Save the payload before publishing and retry with a fresh borrow.
   - On an agent thread, or nested in a dispatch, the publish falls back to drop-after-spin, counted in
     `downgradedCount()`.
 - Any loss on a blocking queue **latches** it.

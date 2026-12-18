@@ -4,6 +4,7 @@
  */
 package com.telamin.mongoose.service.pool;
 
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -42,4 +43,15 @@ public interface ObjectPoolsRegistry {
      * Remove a pool for maintenance/testing.
      */
     void remove(Class<?> type);
+
+    /** Named registrations are independent of the unnamed pool and of other types. */
+    default <T extends PoolAware> ObjectPool<T> getOrCreate(String name, Class<T> type, PoolConfig<T> config) {
+        throw new UnsupportedOperationException();
+    }
+
+    default Optional<PoolSettings> effectiveSettings(Class<?> type) { return Optional.empty(); }
+
+    default Optional<PoolSettings> effectiveSettings(Class<?> type, String name) { return Optional.empty(); }
+
+    default void remove(Class<?> type, String name) { throw new UnsupportedOperationException(); }
 }

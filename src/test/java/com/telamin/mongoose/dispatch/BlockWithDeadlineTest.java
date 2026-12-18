@@ -274,7 +274,7 @@ class BlockWithDeadlineTest {
         Outcome out = publishOnThread(publisher, first);
         assertTrue(out.await(5_000));
         PublishRefusedException refused = assertInstanceOf(PublishRefusedException.class, out.error.get());
-        assertEquals("Msg{42}", refused.item(), "the exception describes the item, it does not hand it back");
+        assertEquals(Msg.class.getName(), refused.item(), "only type metadata escapes the borrow");
         assertEquals(0, first.tracker.currentRefCount(), "the publisher released the reference it was handed");
         assertEquals(1, pool.availableCount(), "returned to the pool exactly once");
         assertEquals(-1, first.payload, "the pool reset the refused instance before the caller saw the refusal");

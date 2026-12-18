@@ -18,7 +18,7 @@ At **1 million messages/second** (single in-VM dispatch hop, pooled events, busy
 
 **Sustained throughput**: ~10 million messages/second in steady state.
 
-**Memory**: zero-GC hot path via pooled events. Stable ~23 MB heap with `GC count: 0` across multiple 10M-message windows.
+**Memory**: in the pooled-event run, the heap stayed near 23 MB with `GC count: 0` across multiple 10M-message windows.
 
 This page summarises benchmark results and observations for the Mongoose Server using the object pool and in-VM event flow.
 
@@ -28,7 +28,7 @@ Source of results:
 
 ## Test setup at a glance
 - Event flow: In-VM EventSource → server event pipeline → handler.
-- Object pooling: Messages are acquired from the global ObjectPoolsRegistry, enabling zero per-operation allocations in steady state.
+- Object pooling: the source borrows messages from the global ObjectPoolsRegistry to reuse payloads.
 - Batching: The server supports batching in parts of the pipeline for throughput; this impacts latency distribution (see below).
 - Threading: Busy-spin agents with best-effort core pinning where available.
 - Machine: Apple Mac (laptop/desktop class). Note: macOS typically lacks strict CPU isolation/affinity controls compared to some Linux setups.
@@ -80,7 +80,7 @@ flowchart TB
 
 Notes:
 
-- Messages are pooled via ObjectPoolsRegistry; publisher acquires and recycles objects to achieve Zero-GC.
+- The publisher takes the source's reference. The last holder releases the message for reuse.
 - Publication uses a single-producer/single-consumer queue into the server; the processor runs on a busy-spin agent (best-effort core pinning on host).
 - Latency is measured end-to-end (publish to handler) and recorded via HdrHistogram for later visualization.
 
@@ -123,8 +123,10 @@ Processed 18000000 messages in 250 ms, heap used: 23 MB, GC count: 0
 Analysis:
 
 - The heap usage remains essentially flat (~23 MB) while tens of millions of messages are processed, and the GC collection count stays at 0 over multiple million‑message windows.
-- The publish loop targets roughly a 250 ns interval per message (≈4 million messages/second). At this rate, any per‑message heap allocation would quickly trigger GC activity and growing heap usage. The flat heap and Zero‑GC behavior demonstrate that pooled events eliminate per‑operation allocations in the hot path.
-- This behavior directly supports the zero‑GC design: pooled messages (BasePoolAware) are recycled; the framework acquires/releases references across queues and handlers, returning objects to the pool at end‑of‑cycle.
+- The publish loop targets roughly a 250 ns interval per message (≈4 million messages/second).
+- No collections were observed during these windows. This does not measure bytes allocated per operation or establish
+  that other configurations avoid allocation. In particular, wrapper snapshots, retained copies and journal encoding
+  can allocate. Measure allocation on the configured path before relying on an allocation budget.
 
 For implementation details of the pooling approach, see the guide: [How to publish pooled events](../example/how-to/how-to-object-pool.md).
 
@@ -180,7 +182,7 @@ The body of the distribution (p50–p99.9) is sub-microsecond. The upward step a
 
 ## What this means
 
-The numbers above describe an in-VM dispatch hop — publisher → SPSC queue → busy-spin agent → handler — with pooled events to eliminate allocation. Per row:
+The numbers above describe an in-VM dispatch hop — publisher → SPSC queue → busy-spin agent → handler — with pooled events to reuse payloads. Per row:
 
 - **p50 = 250 ns at 1M mps**: a Java event dispatcher with a sub-microsecond median is in the same regime as the published numbers for Disruptor / Aeron in-process flows.
 - **p99 = 335 ns at 1M mps**: 99 of 100 events complete inside a single microsecond.
@@ -222,6 +224,6 @@ Replicating on Linux with strict CPU isolation should tighten the p99.99+ tail m
 ## Takeaways
 
 - At 1M mps, **p50 = 250 ns and p99.9 = 875 ns** — 999 events out of 1000 complete inside one microsecond.
-- 10M mps sustained throughput on commodity hardware via batching + zero-GC pooled events; the latency profile changes character above ~1M mps.
+- 10M mps sustained throughput on commodity hardware via batching + pooled events; the latency profile changes character above ~1M mps.
 - The p99.99+ tail is OS-jitter dominated on macOS. Linux + CPU isolation is expected to tighten it; a published Linux re-run is a known follow-up.
 - Tune batching + idle strategy + core pinning per SLA: lower batch + busy-spin + pinned cores for latency; larger batch + multiple agents for throughput.

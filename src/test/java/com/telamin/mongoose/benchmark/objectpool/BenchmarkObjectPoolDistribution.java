@@ -23,11 +23,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * End-to-end example that boots a MongooseServer and uses an EventSource that
- * acquires messages from the global ObjectPool using try-with-resources. The
- * default PoolAware.close() releases the caller's reference and attempts to
- * return to the pool, while the pipeline (queues/consumers) holds and releases
- * its own references.
+ * Measures delivery latency using a pooled message carrying the send time.
+ * The publisher takes the sender's reference. A queue can still own the
+ * message after the send returns, until its consumer finishes dispatch.
  * <p>
  * Run from your IDE by executing main().
  */
@@ -49,8 +47,8 @@ public class BenchmarkObjectPoolDistribution {
     }
 
     /**
-     * EventSource that publishes pooled messages. It uses try-with-resources to
-     * ensure the origin reference is dropped on scope exit.
+     * This source uses the potentially unbounded {@code acquire()} on its own
+     * publisher thread. On an agent, prefill off-thread and use {@code tryAcquire()}.
      */
     public static class PooledEventSource extends AbstractEventSourceService<PooledMessage> {
         private ObjectPool<PooledMessage> pool;
@@ -71,9 +69,8 @@ public class BenchmarkObjectPoolDistribution {
         }
 
         /**
-         * Publish a message value using try-with-resources. The PoolAware.close()
-         * drops the origin reference and attempts to return to pool; queued/consumer
-         * references keep the object alive until fully processed.
+         * Transfer one borrow to {@code output.publish}. Do not close, release or
+         * access the message afterwards, even on a publication deadline refusal.
          */
         public void publish(long value) {
             PooledMessage msg = pool.acquire();

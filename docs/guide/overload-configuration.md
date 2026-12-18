@@ -111,8 +111,10 @@ EventFeedConfig.builder().name("fills").instance(fillSource)
   boot.
 - **Handle `PublishRefusedException`.** It means no subscriber received the item and no sequence number was used,
   so a retry does not duplicate. Reject the order upstream, alarm, or retry.
-- **Pooled items:** copy the payload before you publish if you may retry. The refused instance is back in its pool
-  and has been reset by the time you see the exception. Acquire a fresh one and fill it from your copy.
+- **Pooled items:** refusal consumes the submitted reference. Never inspect, close or retry that borrow.
+  Save the payload before publishing and fill a fresh borrow from that copy. The exception's `item()` gives
+  the mapped type name, not a copy of the payload. In contrast, `tryPublish` returning `false` leaves
+  [the borrow with the source](../example/how-to/how-to-object-pool.md).
 - **Pre-start caches are not protected on drop or block feeds.** A feed that caches events before start
   (`cacheEventLog`) replays them with drop semantics. This is warned. On a `PAUSE` feed the replay pauses at a full
   queue and resumes in order instead (section 5).

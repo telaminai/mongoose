@@ -514,7 +514,7 @@ class ReplayReviewRegressionTest {
 
     // ---- 10: a pooled item in a late subscriber's catch-up -----------------------------------------------------
 
-    public static final class Pooled implements PoolAware, java.io.Serializable {
+    public static final class Pooled implements PoolAware, com.telamin.mongoose.service.pool.RetentionCopy, java.io.Serializable {
         private final transient PoolTracker<Pooled> tracker = new PoolTracker<>();
         private String value;
 
@@ -533,7 +533,7 @@ class ReplayReviewRegressionTest {
         }
 
         @Override
-        public String toString() {
+        public String copyForRetention() {
             return "Pooled[" + value + "]";
         }
     }

@@ -320,6 +320,29 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.4</version>
                 <configuration>
+                    <!-- Preserve Surefire defaults and gate the implemented pool contracts.
+                         The binary fixture needs a separate legacy jar. -->
+                    <includes>
+                        <include>**/Test*.java</include>
+                        <include>**/*Test.java</include>
+                        <include>**/*Tests.java</include>
+                        <include>**/*TestCase.java</include>
+                        <include>**/PoolTransition*Contract.java</include>
+                        <include>**/PoolAcquisitionContract.java</include>
+                        <include>**/PoolApiContract.java</include>
+                        <include>**/PoolCheckedContract.java</include>
+                        <include>**/PoolDocumentationContract.java</include>
+                        <include>**/PoolEnqueueContract.java</include>
+                        <include>**/PoolProgressContract.java</include>
+                        <include>**/PoolRegistrationContract.java</include>
+                        <include>**/PoolSafetyContract.java</include>
+                        <include>**/PoolServiceMoveContract.java</include>
+                        <include>**/PooledCleanupContract.java</include>
+                        <include>**/PooledReplayContract.java</include>
+                        <include>**/PooledMappingContract.java</include>
+                        <include>**/PoolBoundaryContract.java</include>
+                        <include>**/PoolBoundaryRetentionContract.java</include>
+                    </includes>
                     <argLine>
                         --add-opens java.base/jdk.internal.misc=ALL-UNNAMED
                         --add-opens java.base/java.lang.reflect=ALL-UNNAMED
