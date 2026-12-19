@@ -2013,7 +2013,7 @@ public class EventToQueuePublisher<T> {
         journalItem(mappedItem, sequenceNumber);
 
         if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber + " publish:" + itemToPublish);
+            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
         }
 
         // the publisher's own reference to a pooled item (the one acquire handed over), held until every queue holds
@@ -2027,7 +2027,7 @@ public class EventToQueuePublisher<T> {
                 if (!startComplete || retainEventLogAfterStart) {
                     // Store a detached snapshot in the cache to avoid retaining pooled instances: the cache holds no
                     // reference
-                    Object cachedData = (mappedItem instanceof PoolAware)
+                    Object cachedData = publisherRef != null
                             ? String.valueOf(mappedItem)
                             : mappedItem;
                     NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
@@ -2102,7 +2102,7 @@ public class EventToQueuePublisher<T> {
         }
 
         if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber + " publish:" + itemToCache);
+            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
         }
         sequenceNumber++;
         if (positioned) {
@@ -2266,41 +2266,40 @@ public class EventToQueuePublisher<T> {
     }
 
     private Object mapItemSafely(T item, String context) {
+        Object mapped;
         try {
-            Object mapped = dataMapper.apply(item);
-            if (mapped == null) {
-                log.fine("mappedItem is null");
-            }
-            if (item != mapped && (item instanceof PoolAware poolAware)) {
-                // the input is not published (its mapping is, or nothing is): drop the reference handed over with it
-                poolAware.getPoolTracker().releaseReference();
-            }
-            return mapped;
+            mapped = dataMapper.apply(item);
         } catch (Throwable t) {
             // the input is not published: drop the reference handed over with it, or a pooled input leaks and the
             // pool runs dry (review of #63)
             releaseUnpublished(item);
-            log.severe("data mapping (" + context + ") failed: publisher=" + name + ", nextSequenceNumber=" + (sequenceNumber + 1) + ", item=" + item + ", error=" + t);
+            log.severe("data mapping (" + context + ") failed: publisher=" + name + ", nextSequenceNumber=" + (sequenceNumber + 1) + ", error=" + t);
             com.telamin.mongoose.service.error.ErrorReporting.report(
                     "EventToQueuePublisher:" + name,
-                    "data mapping failed for " + context + ": nextSeq=" + (sequenceNumber + 1) + ", item=" + item,
+                    "data mapping failed for " + context + ": nextSeq=" + (sequenceNumber + 1),
                     t,
                     com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
             return null;
         }
+        if (item != mapped) {
+            // Wrapping or unwrapping the same payload moves the publisher's
+            // reference. Only a different owner (or a filter) ends it here.
+            PoolTracker<?> input = trackerOf(item);
+            if (input != null && input != trackerOf(mapped)) input.releaseReference();
+        }
+        return mapped;
     }
 
     /** Releases the reference handed over with a pooled item that is not published; a failed release is reported. */
     private void releaseUnpublished(Object item) {
-        if (item instanceof PoolAware poolAware) {
-            try {
-                poolAware.getPoolTracker().releaseReference();
-            } catch (Throwable releaseFailed) {
-                log.severe("pooled item reference release failed: publisher=" + name + ", error=" + releaseFailed);
-                com.telamin.mongoose.service.error.ErrorReporting.report("EventToQueuePublisher:" + name,
-                        "pooled item reference release failed", releaseFailed,
-                        com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
-            }
+        try {
+            PoolTracker<?> input = trackerOf(item);
+            if (input != null) input.releaseReference();
+        } catch (Throwable releaseFailed) {
+            log.severe("pooled item reference release failed: publisher=" + name + ", error=" + releaseFailed);
+            com.telamin.mongoose.service.error.ErrorReporting.report("EventToQueuePublisher:" + name,
+                    "pooled item reference release failed", releaseFailed,
+                    com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
         }
     }
 

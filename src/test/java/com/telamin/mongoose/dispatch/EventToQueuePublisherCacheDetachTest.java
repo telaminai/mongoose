@@ -5,6 +5,7 @@
 package com.telamin.mongoose.dispatch;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
+import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.PoolAware;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
@@ -42,6 +43,44 @@ public class EventToQueuePublisherCacheDetachTest {
     @AfterEach
     void cleanup() {
         Pools.SHARED.remove(PooledMsg.class);
+    }
+
+    @Test
+    void wrappingTransfersTheReferenceButTheRetainedLogCannotKeepIt() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, m -> m.payload = 0, 1);
+        var publisher = new EventToQueuePublisher<PooledMsg>("wrap");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(8);
+        publisher.addTargetQueue(queue, "reader");
+        publisher.setDataMapper(m -> new NamedFeedEventImpl<PooledMsg>("wrap").data(m));
+        publisher.setCacheEventLog(true);
+        publisher.setRetainEventLogAfterStart(true);
+        publisher.startComplete();
+
+        PooledMsg input = pool.acquire();
+        input.payload = 7;
+        publisher.publish(input);
+        var queued = assertInstanceOf(NamedFeedEvent.class, queue.poll());
+        assertSame(input, queued.data());
+        assertEquals(7, input.payload);
+        assertNull(pool.tryAcquire());
+        input.getPoolTracker().releaseReference();
+        var next = pool.tryAcquire();
+        assertSame(input, next);
+        next.payload = 99;
+        assertInstanceOf(String.class, publisher.getEventLog().getFirst().data());
+        next.getPoolTracker().releaseReference();
+    }
+
+    @Test
+    void mappingAwayOrRejectingANamedInputReleasesItsPayload() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, null, 1);
+        var publisher = new EventToQueuePublisher<Object>("map");
+        publisher.setDataMapper(m -> null);
+        publisher.publish(new NamedFeedEventImpl<PooledMsg>("in").data(pool.acquire()));
+        assertEquals(1, pool.availableCount());
+        publisher.setDataMapper(m -> { throw new IllegalArgumentException("mapping"); });
+        publisher.publish(new NamedFeedEventImpl<PooledMsg>("in").data(pool.acquire()));
+        assertEquals(1, pool.availableCount());
     }
 
     @Test
