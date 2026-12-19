@@ -31,6 +31,10 @@ public static class PooledMessage extends BasePoolAware {
 public static class PooledEventSource extends AbstractEventSourceService<PooledMessage> {
     private ObjectPool<PooledMessage> pool;
 
+    public PooledEventSource() {
+        super("pooledSource");
+    }
+
     @ServiceRegistered
     public void setObjectPoolsRegistry(
         ObjectPoolsRegistry objectPoolsRegistry, 

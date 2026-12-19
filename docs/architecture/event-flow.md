@@ -15,8 +15,10 @@ serialises writes. The control mailbox uses `ManyToOneConcurrentArrayQueue` and 
 Sink registrations also use many-to-one queues. These queues serve different purposes; they do not establish one
 server-wide event order.
 
-When a processor leaves, its reader registration is removed. An empty reader is retired and its queued pooled
-references are released. Source unsubscription occurs only when no group reads that subscription key.
+When the last listener leaves a reader, unregister its binding before closing the reader. Other callback
+types in the group can still read the same queue. Only the last binding drains abandoned references,
+after its producer has stopped or been detached. Source unsubscription occurs only when no group reads
+that subscription key.
 
 ## Wrapping and ownership
 
@@ -33,6 +35,15 @@ without acquiring ownership or copying it. See [object pooling](object_pooling.m
 A publisher lock covers publication, cache replay and target changes. It remains held while a full target queue is
 retried for about 10 ms; after that, the copy for that queue is dropped, reported and counted in `droppedCount()`.
 Other queues can still receive their copies. A queue copy may serve several processors.
+
+A push cannot force a cached source position through a blocked never-drop queue. Until that position
+can be offered, the feed counts a drop for each target of the later push rather than letting it
+overtake the position. Use `tryPublish` for retryable inputs. Unpositioned cached items retain the
+per-queue push policy.
+
+On a feed with a source committer, do not add or remove subscribers from inside a publication
+callback. The publisher rejects reentrant target changes with `IllegalStateException` while
+reserving delivery. Schedule the change after the publish returns instead.
 
 A slow target delays other targets and callers using the same publisher. The bounded queue-offer retry does
 **not** establish a hard end-to-end bound on lock acquisition, mapping, journalling or the whole publish call.
