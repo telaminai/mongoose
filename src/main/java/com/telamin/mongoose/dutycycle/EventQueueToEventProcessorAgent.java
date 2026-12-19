@@ -31,6 +31,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     private final Logger logger;
     private com.telamin.mongoose.dispatch.RetryPolicy retryPolicy = com.telamin.mongoose.dispatch.RetryPolicy.defaultProcessingPolicy();
     private Runnable unsubscribeAction;
+    private java.util.function.BooleanSupplier ownsBacklog = () -> true;
     private ProcessorDispatchException terminalFailure;
     /** Last receiver removed: leave queued commands/resources for onClose, never drain into an empty strategy. */
     private boolean drainDisabled;
@@ -696,6 +697,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     @Override
     public void onClose() {
         logger.info("onClose");
+        if (!ownsBacklog.getAsBoolean()) return;
         // Its producer has been detached (or stopped at server shutdown). Discarding the reader must release the
         // references held by its abandoned backlog, including wrappers, rather than exhaust the source's pool.
         Object event;
@@ -751,6 +753,12 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
      */
     public EventQueueToEventProcessorAgent withUnsubscribeAction(Runnable unsubscribeAction) {
         this.unsubscribeAction = unsubscribeAction;
+        return this;
+    }
+
+    /** A removed callback must not discard work belonging to a surviving reader of the same queue. */
+    public EventQueueToEventProcessorAgent withBacklogOwnership(java.util.function.BooleanSupplier ownsBacklog) {
+        this.ownsBacklog = java.util.Objects.requireNonNull(ownsBacklog);
         return this;
     }
 

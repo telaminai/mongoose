@@ -56,6 +56,7 @@ class ProcessingCheckpointSharedQueueTest {
         r2.registerProcessor(s2);
         r2.deregisterProcessor(s2);          // the second binding leaves; the first stays on the shared queue
         for (long i = 1; i <= 3; i++) assertTrue(f.pub().tryPublish("a" + i, i));
+        r2.onClose();                        // closing the departing binding cannot discard the survivor's backlog
         r1.doWork();
         assertEquals(3, s1.got.size());
         ProcessingCheckpoint.Mark mark = checkpoint.mark();

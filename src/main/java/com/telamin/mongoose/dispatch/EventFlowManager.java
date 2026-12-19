@@ -671,11 +671,13 @@ public class EventFlowManager {
         // a reader's unsubscribe action can run more than once (a second deregistration with no listeners left): it
         // releases its share of the queue's binding once only (review 3, item 3)
         java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean drainOnClose = new java.util.concurrent.atomic.AtomicBoolean(true);
         Runnable unsubscribeAndUnbind = () -> {
             boolean lastOfQueue = false;
             if (released.compareAndSet(false, true)) {
                 synchronized (queueBindings) {
                     lastOfQueue = --binding.bindings == 0;
+                    drainOnClose.set(lastOfQueue);
                     if (lastOfQueue) queueBindings.remove(eventQueue, binding);
                 }
             }
@@ -690,6 +692,7 @@ public class EventFlowManager {
         };
         var reader = new EventQueueToEventProcessorAgent(eventQueue, eventMapperSupplier.get(), name, eventSourceKey.sourceName(),
                 type.name()).withUnsubscribeAction(unsubscribeAndUnbind).withDropMarks(dropMarks)
+                .withBacklogOwnership(drainOnClose::get)
                 .withDispatchedCounter(dispatched).withCompletionFailureCounter(queuePublisher::completionFailed);
         queuePublisher.bindContainment(name, () -> reader.failureFenced()
                 || (subscriber instanceof com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent group
