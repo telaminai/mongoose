@@ -129,6 +129,15 @@ public class EventToQueuePublisherCacheDetachTest {
 
         PooledMsg input = pool.acquire();
         input.payload = 7;
+        long before = PoolTracker.lateReleaseCount();
+        assertThrows(IllegalArgumentException.class, () -> publisher.publish(input));
+        assertEquals(before, PoolTracker.lateReleaseCount());
+        assertTrue(queue.isEmpty());
+        assertTrue(publisher.getEventLog().isEmpty());
+        assertEquals(0, publisher.getSequenceNumber());
+        assertSame(input, pool.tryAcquire());
+        publisher.setRetainEventLogAfterStart(false);
+        input.payload = 7;
         publisher.publish(input);
         var queued = assertInstanceOf(NamedFeedEvent.class, queue.poll());
         assertSame(input, queued.data());
@@ -138,7 +147,7 @@ public class EventToQueuePublisherCacheDetachTest {
         var next = pool.tryAcquire();
         assertSame(input, next);
         next.payload = 99;
-        assertInstanceOf(String.class, publisher.getEventLog().getFirst().data());
+        assertTrue(publisher.getEventLog().isEmpty());
         next.getPoolTracker().releaseReference();
     }
 

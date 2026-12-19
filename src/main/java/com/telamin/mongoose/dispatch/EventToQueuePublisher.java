@@ -2028,6 +2028,11 @@ public class EventToQueuePublisher<T> {
         // offered to the next queue (#54). Released last, it returns the item when no queue took it
         PoolTracker<?> publisherRef = trackerOf(mappedItem);
         try {
+            boolean cache = cacheEventLog;
+            boolean retain = cache && (!startComplete || retainEventLogAfterStart);
+            if (retain && publisherRef != null && mappedItem instanceof NamedFeedEvent<?>) {
+                throw new IllegalArgumentException("Cannot retain a named event with pooled data; publish an independent snapshot");
+            }
             publishCounter.increment();
             sequenceNumber++;
             if (positioned) {
@@ -2040,10 +2045,10 @@ public class EventToQueuePublisher<T> {
             if (log.isLoggable(Level.FINE)) {
                 log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
             }
-            if (cacheEventLog) {
+            if (cache) {
                 // a publish dispatches what was cached first, whatever the policy (a tryPublish flushed it already)
                 dispatchCached(CacheFlush.ALL);
-                if (!startComplete || retainEventLogAfterStart) {
+                if (retain) {
                     // Store a detached snapshot in the cache to avoid retaining pooled instances: the cache holds no
                     // reference
                     Object cachedData = publisherRef != null
