@@ -48,7 +48,13 @@ class EarlyStartDeathReviewTest {
                     add.reply().get(2, TimeUnit.SECONDS).outcome(),
                     "an accepted add must be answered without another sender");
             assertEquals(ControlDriver.GroupState.DEAD, group.control().state());
-            assertEquals(0, group.control().outstanding());
+            // Joining the worker does not join the death checker. Its sweep completes the reply
+            // before removing the request, so observe cleanup without triggering another sweep.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (group.control().outstanding() != 0 && System.nanoTime() - deadline < 0) {
+                Thread.sleep(1);
+            }
+            assertEquals(0, group.control().outstanding(), "the death checker must retire the answered request");
         } finally {
             logger.removeHandler(failedSink);
             logger.setLevel(oldLevel);
