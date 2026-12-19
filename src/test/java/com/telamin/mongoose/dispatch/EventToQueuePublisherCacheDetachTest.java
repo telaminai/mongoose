@@ -102,12 +102,18 @@ public class EventToQueuePublisherCacheDetachTest {
         checkHolders(pool, a, b);
         publisher.publish(new BroadcastEvent(pool.tryAcquire()));
         checkHolders(pool, a, b);
-        publisher.publishReplay(new ReplayRecord(pool.tryAcquire(), 1));
+        var first = new ReplayRecord();
+        first.setEvent(pool.tryAcquire());
+        first.setWallClockTime(1);
+        publisher.publishReplay(first);
         checkHolders(pool, a, b);
 
         assertTrue(a.offer("full"));
         assertTrue(a.offer("full"));
-        publisher.publishReplay(new ReplayRecord(pool.tryAcquire(), 2));
+        var second = new ReplayRecord();
+        second.setEvent(pool.tryAcquire());
+        second.setWallClockTime(2);
+        publisher.publishReplay(second);
         assertEquals(1, publisher.droppedCount("a"));
         assertNull(pool.tryAcquire());
         discard(b);
