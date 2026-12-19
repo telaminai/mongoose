@@ -232,7 +232,7 @@ Optional dependency for pinning:
 
 - To enable actual OS-level pinning, add the test/runtime dependency on OpenHFT Affinity in your project.
   See this repository’s POM for an example test-scoped optional
-  dependency: [pom.xml](https://github.com/telaminai/mongoose/blob/feature/control-plane/pom.xml) (artifact
+  dependency: [pom.xml](https://github.com/telaminai/mongoose/blob/main/pom.xml) (artifact
   net.openhft:affinity).
 - A simple optional test that exercises pinning via reflection is provided
   here: [CoreAffinityOptionalTest]({{source_root}}/test/java/com/telamin/mongoose/internal/CoreAffinityOptionalTest.java).

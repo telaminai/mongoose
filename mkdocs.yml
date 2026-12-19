@@ -70,7 +70,7 @@ extra:
     - icon: fontawesome/brands/github
       link: https://github.com/telaminai
   # Define variables here
-  source_root: https://github.com/telaminai/mongoose/tree/feature/control-plane/src
+  source_root: https://github.com/telaminai/mongoose/blob/main/src
   example_root: https://github.com/telaminai/mongoose-examples/tree/main
   mongoose_version: 1.1.0
   release_date: "RC pending publication"

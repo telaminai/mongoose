@@ -133,8 +133,7 @@ Notes:
 
 - Processor
   source: [HandlerPipeServerBootExample.java]({{source_root}}/test/java/com/telamin/mongoose/example/handlerpipe/HandlerPipeServerBootExample.java)
-- Test
-  node: [HandlerPipeTest.java]({{source_root}}/test/java/com/telamin/mongoose/connector/memory/HandlerPipeTest.java#L17)
+- Lifecycle test: [HandlerPipeTest.java](https://github.com/telaminai/mongoose/blob/ba189b6975748a87f2cd671b4ab02ddcf6f11930/src/test/java/com/telamin/mongoose/connector/memory/HandlerPipeTest.java#L23)
 - Complete how-to example: [HandlerPipe Example](https://github.com/telaminai/mongoose-examples/blob/229e01e2f508bdf084a611677dc93c1174c96bdc/how-to/handler-pipe)
 
 ## Lifecycle semantics
