@@ -913,11 +913,17 @@ public class EventToQueuePublisher<T> {
 
     /** True while the queue path is latched, bound or not: its health check is kept until an operator clears it. */
     public boolean latched(String path) {
-        synchronized (publishLock) {
-            for (Latch latch : latches.values()) {
-                if (java.util.Objects.equals(latch.path, path)) return true;
+        // A restarted subscriber checks retained latches before its reader can start.
+        subscriberChangesWaiting.incrementAndGet();
+        try {
+            synchronized (publishLock) {
+                for (Latch latch : latches.values()) {
+                    if (java.util.Objects.equals(latch.path, path)) return true;
+                }
+                return false;
             }
-            return false;
+        } finally {
+            subscriberChangesWaiting.decrementAndGet();
         }
     }
 
@@ -2017,24 +2023,23 @@ public class EventToQueuePublisher<T> {
     }
 
     private void commit(Object itemToPublish, Object mappedItem, boolean positioned, Object position) {
-        publishCounter.increment();
-        sequenceNumber++;
-        if (positioned) {
-            pendingAcks.add(sequenceNumber, position);
-        } else {
-            position = null;
-        }
-        journalItem(mappedItem, sequenceNumber);
-
-        if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
-        }
-
         // the publisher's own reference to a pooled item (the one acquire handed over), held until every queue holds
         // its own: released first, the first consumer to finish could return it to the pool while it was still being
         // offered to the next queue (#54). Released last, it returns the item when no queue took it
         PoolTracker<?> publisherRef = trackerOf(mappedItem);
         try {
+            publishCounter.increment();
+            sequenceNumber++;
+            if (positioned) {
+                pendingAcks.add(sequenceNumber, position);
+            } else {
+                position = null;
+            }
+            journalItem(mappedItem, sequenceNumber);
+
+            if (log.isLoggable(Level.FINE)) {
+                log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
+            }
             if (cacheEventLog) {
                 // a publish dispatches what was cached first, whatever the policy (a tryPublish flushed it already)
                 dispatchCached(CacheFlush.ALL);
@@ -2115,37 +2120,36 @@ public class EventToQueuePublisher<T> {
             return;
         }
 
-        if (log.isLoggable(Level.FINE)) {
-            log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
-        }
-        sequenceNumber++;
-        if (positioned) {
-            pendingAcks.add(sequenceNumber, position);
-        } else {
-            position = null;
-        }
-        journalItem(mappedItem, sequenceNumber);
-        if (!cacheEventLog && positioned) {
-            // nothing will ever hold it: due as soon as what was published before it is
-            pendingAcks.dispatched(sequenceNumber, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
-        }
-        if (cacheEventLog) {
-            // For explicit cache without publish, detach from pool and store the original instance
-            PoolTracker<?> tracker = trackerOf(mappedItem);
-            if (tracker != null) {
-                tracker.removeFromPool();
+        PoolTracker<?> tracker = trackerOf(mappedItem);
+        try {
+            if (log.isLoggable(Level.FINE)) {
+                log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
             }
-            NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
-                    .data(mappedItem)
-                    .sequenceNumber(sequenceNumber);
-            eventLog.add(namedFeedEvent);
-            eventLogPositions.add(position);
-        } else {
-            // nothing holds the item (no event log, no dispatch): drop the reference handed over with it
-            PoolTracker<?> tracker = trackerOf(mappedItem);
-            if (tracker != null) {
-                tracker.releaseReference();
+            sequenceNumber++;
+            if (positioned) {
+                pendingAcks.add(sequenceNumber, position);
+            } else {
+                position = null;
             }
+            journalItem(mappedItem, sequenceNumber);
+            if (!cacheEventLog && positioned) {
+                // nothing will ever hold it: due as soon as what was published before it is
+                pendingAcks.dispatched(sequenceNumber, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
+            }
+            if (cacheEventLog) {
+                // For explicit cache without publish, detach from pool and store the original instance
+                if (tracker != null) {
+                    tracker.removeFromPool();
+                    tracker = null; // detached, held by the cache
+                }
+                NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
+                        .data(mappedItem)
+                        .sequenceNumber(sequenceNumber);
+                eventLog.add(namedFeedEvent);
+                eventLogPositions.add(position);
+            }
+        } finally {
+            if (tracker != null) tracker.releaseReference();
         }
     }
 
