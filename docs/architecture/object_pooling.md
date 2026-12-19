@@ -39,7 +39,7 @@ flowchart TB
 
 ## Capacity, partitions, and queues
 
-- Capacity: the total number of instances that may be created for a given class. The pool will create on demand up to the configured capacity.
+- Capacity bounds managed instances, not lifetime factory calls or objects retained outside the pool. A failed creation restores its reservation. A factory must supply a fresh instance with its own stable tracker.
 - Partitions: the pool’s free list is partitioned to reduce cross-thread contention; each partition is a bounded, lock-free MPMC queue using org.agrona.concurrent.ManyToManyConcurrentArrayQueue.
 - Default partitions: by default, partitions ~= min(available processors, 8) rounded to a power of two. You can specify both capacity and partitions explicitly via ObjectPools.getOrCreate(type, factory, reset, capacity, partitions).
 
@@ -54,18 +54,24 @@ flowchart TB
 - Origin release: no action is required by the sender. The reference acquire() handed out passes to the publisher on publish; the publisher holds it until every target queue holds its own reference, then releases it.
 - Returning to pool: the release that takes the count to zero returns the instance, exactly once per cycle. returnToPool() is retained as a safe no-op for legacy callers; it never attempts a second return, including after another thread has acquired the instance again.
 - Exhaustion: at capacity, acquire() waits (spin, then yield) until an instance is returned and never returns null. A leaked reference therefore shows as a publisher waiting in acquire() for good once the pool has run dry.
-- Reset: an optional reset hook is invoked just before an instance is placed on the free list, allowing the caller to clear state.
+- Exhaustion without waiting: the built-in pool's `tryAcquire()` scans the partitions once and makes at most one creation reservation attempt. Null means retry later, not proof the pool is empty. It may run the supplied factory; keep that callback bounded. Third-party implementations must opt in or the default throws `UnsupportedOperationException`.
+- Reset: if the reset hook throws, the final release retires the dirty instance and restores capacity. Ordinary failures are reported; errors propagate. Do not retry a consumed reference.
 
 ## Integration with dispatch/pipeline
 
 - EventToQueuePublisher and caches: a published pooled item is cached as a String snapshot and the cache holds no reference. An item given to cache() is detached from the pool (via PoolTracker.removeFromPool), replaced by a fresh instance in the pool, and cached as-is; a detached item's references are not counted. For each queue write, a reference is acquired before the offer and released if the offer is abandoned.
 - Publisher: holds the origin reference until every queue has its reference, then releases it (telaminai/mongoose#54: released first, the first consumer to finish could recycle the item while it was still being offered to the next queue).
 - Consumers: EventQueueToEventProcessorAgent releases its queue's reference after the event has been dispatched to every processor on that queue, never before; the last release returns the event to its pool.
+- Mapping: a mapper may wrap or unwrap the same pooled payload. The publisher transfers the existing reference, not another one. A filter, failed mapping or different owner releases the input. A retained publish uses a String snapshot even for a named envelope with pooled data. This is not a typed replay copy.
+- Each item must have a single pooled owner, accessible through stable getters. Named, broadcast, replay, positioned and journal envelopes may nest up to 64 levels. Do not change a wrapper or its payload after hand-off. A pooled replay passes its reference to the publisher just like a live event; each accepted queue takes a reference before the offer, and a failed offer releases it.
+- Closing a removed reader must leave a shared queue to its remaining readers. Stop or unsubscribe the producer before the last reader discards the backlog.
+- Detach requires a live reference. Holders caching the same object trigger one replacement, not one per cache. If the replacement factory fails, the original stays detached and the next acquisition can create lazily. Detached data is shared, not deep-copied.
 
 ## Threading model and safety
 
 - Multi-producer/multi-consumer: the pool’s free list is MPMC with partitioning to reduce cache contention.
-- Reference counting is maintained via atomics in PoolTracker; it is safe under concurrent acquire/release/return operations.
+- Reserve a new reference **before** handing it to a second thread, while you still own yours. Do not race an unowned alias with the last release. A late release after re-acquisition can release the next owner's reference.
+- Unsubscribe or stop the producer before closing and draining a reader. A still-bound queue can refill after close. Size for simultaneous queue backlogs and in-flight references: one slow reader can exhaust a shared pool even when other readers keep up.
 - Legacy return: returnToPool() is always a no-op; final return occurs when the last holder releases.
 
 ## Configuration notes
