@@ -9,6 +9,7 @@ import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
 import com.telamin.mongoose.internal.NoOpCountersService;
+import static com.telamin.mongoose.internal.QueuePayload.trackerOf;
 import com.telamin.mongoose.replay.EventCodec;
 import com.telamin.mongoose.replay.EventJournal;
 import com.telamin.mongoose.replay.JournalledItem;
@@ -1957,7 +1958,7 @@ public class EventToQueuePublisher<T> {
     private void discardDeferred() {
         Deferred left;
         while ((left = deferredDuringCommit.pollFirst()) != null) {
-            if (left.item() != null && left.kind() != DeferredKind.REPLAY) releaseUnpublished(left.item());
+            if (left.item() != null) releaseUnpublished(left.item());
         }
     }
 
@@ -2169,13 +2170,20 @@ public class EventToQueuePublisher<T> {
     }
 
     private void replaySerialised(ReplayRecord record) {
-        for (int i = 0, targetQueuesSize = targetQueues.size(); i < targetQueuesSize; i++) {
-            NamedQueue namedQueue = targetQueues.get(i);
-            OneToOneConcurrentArrayQueue<Object> targetQueue = namedQueue.targetQueue();
-            if (!targetQueue.offer(record)) recordDrop(namedQueue, -1, "replay offer full; no retry");
-            if (log.isLoggable(Level.FINE)) {
-                log.fine("queue:" + namedQueue.name() + " size:" + targetQueue.size());
+        PoolTracker<?> owner = trackerOf(record);
+        try {
+            for (NamedQueue target : targetQueues) {
+                boolean offered = false;
+                if (owner != null) owner.acquireReference();
+                try {
+                    offered = target.targetQueue().offer(record);
+                } finally {
+                    if (!offered && owner != null) owner.releaseReference();
+                }
+                if (!offered) recordDrop(target, -1, "replay offer full; no retry");
             }
+        } finally {
+            if (owner != null) owner.releaseReference();
         }
     }
 
@@ -2279,13 +2287,17 @@ public class EventToQueuePublisher<T> {
     }
 
     private Object mapItemSafely(T item, String context) {
+        // A mapper may replace or clear an envelope's payload. A bare owner's
+        // tracker is stable, so the common identity case needs no extra read.
+        PoolTracker<?> wrapped = item instanceof PoolAware ? null : trackerOf(item);
         Object mapped;
         try {
             mapped = dataMapper.apply(item);
         } catch (Throwable t) {
             // the input is not published: drop the reference handed over with it, or a pooled input leaks and the
             // pool runs dry (review of #63)
-            releaseUnpublished(item);
+            if (wrapped != null) wrapped.releaseReference();
+            else if (item instanceof PoolAware) releaseUnpublished(item);
             log.severe("data mapping (" + context + ") failed: publisher=" + name + ", nextSequenceNumber=" + (sequenceNumber + 1) + ", error=" + t);
             com.telamin.mongoose.service.error.ErrorReporting.report(
                     "EventToQueuePublisher:" + name,
@@ -2294,11 +2306,27 @@ public class EventToQueuePublisher<T> {
                     com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
             return null;
         }
-        if (item != mapped) {
+        if (item != mapped || wrapped != null) {
             // Wrapping or unwrapping the same payload moves the publisher's
             // reference. Only a different owner (or a filter) ends it here.
-            PoolTracker<?> input = trackerOf(item);
-            if (input != null && input != trackerOf(mapped)) input.releaseReference();
+            PoolTracker<?> input = item instanceof PoolAware owner ? owner.getPoolTracker() : wrapped;
+            if (input != null) {
+                PoolTracker<?> output;
+                try {
+                    output = trackerOf(mapped);
+                } catch (Throwable invalid) {
+                    input.releaseReference();
+                    throw invalid;
+                }
+                if (input != output) {
+                    try {
+                        input.releaseReference();
+                    } catch (Throwable failure) {
+                        if (output != null) output.releaseReference();
+                        throw failure;
+                    }
+                }
+            }
         }
         return mapped;
     }
@@ -2495,24 +2523,6 @@ public class EventToQueuePublisher<T> {
                 : "cached or replayed item");
     }
 
-    private PoolTracker<?> trackerOf(Object item) {
-        if (item instanceof PositionedItem positioned) {
-            item = positioned.item();
-        }
-        if (item instanceof JournalledItem journalled) {
-            item = journalled.item();
-        }
-        if (item instanceof PoolAware pa) {
-            return pa.getPoolTracker();
-        }
-        if (item instanceof NamedFeedEvent<?> nfe) {
-            Object data = nfe.data();
-            if (data instanceof PoolAware pa) {
-                return pa.getPoolTracker();
-            }
-        }
-        return null;
-    }
 
     /** Current binding's drop count, even when performance counters are disabled; removed bindings are forgotten. */
     public long droppedCount(String queueName) {

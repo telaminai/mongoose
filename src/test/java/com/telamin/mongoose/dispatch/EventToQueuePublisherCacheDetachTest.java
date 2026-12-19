@@ -6,6 +6,10 @@ package com.telamin.mongoose.dispatch;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
+import com.telamin.fluxtion.runtime.event.BroadcastEvent;
+import com.telamin.fluxtion.runtime.event.ReplayRecord;
+import com.telamin.mongoose.dutycycle.EventQueueToEventProcessorAgent;
+import com.telamin.mongoose.service.EventSource;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.PoolAware;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
@@ -69,6 +73,60 @@ public class EventToQueuePublisherCacheDetachTest {
         next.payload = 99;
         assertInstanceOf(String.class, publisher.getEventLog().getFirst().data());
         next.getPoolTracker().releaseReference();
+    }
+
+    @Test
+    void mapperClearingTheEnvelopeCannotLoseTheInputReference() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, null, 1);
+        var publisher = new EventToQueuePublisher<NamedFeedEventImpl<PooledMsg>>("clear");
+        publisher.setDataMapper(n -> {
+            n.data(null);
+            return null;
+        });
+        var wrapper = new NamedFeedEventImpl<PooledMsg>("in");
+        wrapper.data(pool.acquire());
+        publisher.publish(wrapper);
+        assertEquals(1, pool.availableCount());
+    }
+
+    @Test
+    void queueAndReaderAgreeOnNestedAndReplayOwners() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, null, 1);
+        var publisher = new EventToQueuePublisher<Object>("fanout");
+        var a = new OneToOneConcurrentArrayQueue<Object>(2);
+        var b = new OneToOneConcurrentArrayQueue<Object>(2);
+        publisher.addTargetQueue(a, "a");
+        publisher.addTargetQueue(b, "b");
+        publisher.setEventWrapStrategy(EventSource.EventWrapStrategy.SUBSCRIPTION_NAMED_EVENT);
+        publisher.publish(new NamedFeedEventImpl<PooledMsg>("in").data(pool.acquire()));
+        checkHolders(pool, a, b);
+        publisher.publish(new BroadcastEvent(pool.tryAcquire()));
+        checkHolders(pool, a, b);
+        publisher.publishReplay(new ReplayRecord(pool.tryAcquire(), 1));
+        checkHolders(pool, a, b);
+
+        assertTrue(a.offer("full"));
+        assertTrue(a.offer("full"));
+        publisher.publishReplay(new ReplayRecord(pool.tryAcquire(), 2));
+        assertEquals(1, publisher.droppedCount("a"));
+        assertNull(pool.tryAcquire());
+        discard(b);
+        assertEquals(1, pool.availableCount());
+    }
+
+    private void checkHolders(ObjectPool<PooledMsg> pool, OneToOneConcurrentArrayQueue<Object> a,
+                              OneToOneConcurrentArrayQueue<Object> b) {
+        assertEquals(1, a.size());
+        assertEquals(1, b.size());
+        assertEquals(0, pool.availableCount());
+        discard(a);
+        assertEquals(0, pool.availableCount());
+        discard(b);
+        assertEquals(1, pool.availableCount());
+    }
+
+    private void discard(OneToOneConcurrentArrayQueue<Object> queue) {
+        new EventQueueToEventProcessorAgent(queue, new EventToOnEventInvokeStrategy(), "stopped").onClose();
     }
 
     @Test

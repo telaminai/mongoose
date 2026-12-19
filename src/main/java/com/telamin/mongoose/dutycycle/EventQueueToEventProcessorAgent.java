@@ -8,13 +8,12 @@ package com.telamin.mongoose.dutycycle;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.annotations.feature.Experimental;
 import com.telamin.fluxtion.runtime.event.BroadcastEvent;
-import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
 import com.telamin.mongoose.replay.GroupRecorder;
 import com.telamin.mongoose.replay.JournalledItem;
 import com.telamin.mongoose.replay.ReplayRoute;
 import com.telamin.mongoose.service.EventToInvokeStrategy;
-import com.telamin.mongoose.service.pool.PoolAware;
+import static com.telamin.mongoose.internal.QueuePayload.trackerOf;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -793,31 +792,4 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         return eventToInvokeStrategy.registeredProcessors();
     }
 
-    private PoolTracker<?> trackerOf(Object event) {
-        if (event == null) return null;
-        Object candidate = event;
-        if (candidate instanceof com.telamin.mongoose.dispatch.PositionedItem positioned) {
-            candidate = positioned.item();
-        }
-        if (candidate instanceof JournalledItem journalled) { // any group: see doWork
-            candidate = journalled.item();
-        }
-        if (candidate instanceof ReplayRecord rr) {
-            candidate = rr.getEvent();
-        }
-        if (candidate instanceof BroadcastEvent be) {
-            candidate = be.getEvent();
-        }
-        // If the current candidate is already PoolAware, prefer its tracker (future-proof for pooled wrappers)
-        if (candidate instanceof PoolAware paDirect) {
-            return paDirect.getPoolTracker();
-        }
-        if (candidate instanceof NamedFeedEvent<?> nfe) {
-            Object data = nfe.data();
-            if (data instanceof PoolAware pa) {
-                return pa.getPoolTracker();
-            }
-        }
-        return null;
-    }
 }
