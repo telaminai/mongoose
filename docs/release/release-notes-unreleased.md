@@ -16,6 +16,34 @@ includes direct `publish` on a caching feed before startup. Before startup, `try
 broadcast and positioned inputs) now log a String, not a typed replayable copy. Use an independent snapshot. See
 [object pooling](../architecture/object_pooling.md) for other envelopes and explicit caching.
 
+### Behaviour changes
+
+- **Cached positions take priority.** If a never-drop queue blocks a cached position, a later
+  push is dropped and counted once per target. The cached position stays pending. Use
+  `tryPublish(item, position)` for retryable inputs. If it returns `false`, keep the item and
+  its position and retry later.
+- **Subscription changes must wait.** On a feed with a source committer, adding or removing a
+  subscriber from a callback during a publication commit throws `IllegalStateException`.
+  Schedule the change after publication returns. See [event flow](../architecture/event-flow.md).
+- **Failed resets retire the instance.** The built-in pool restores capacity instead of recycling
+  a dirty object. It reports ordinary reset failures; an `Error` propagates from a direct release.
+  The reference has already been consumed. Do not release it again.
+- **Detach only while borrowed.** Calling `removeFromPool()` after return throws
+  `IllegalStateException`. Multiple holders detaching the same live instance cause only one replacement.
+- **Factories must return an instance.** If the factory returns `null`, both `acquire()` and
+  `tryAcquire()` throw `NullPointerException`. A failed creation restores the capacity reservation.
+
+### New APIs
+
+- `ObjectPool.tryAcquire()` tries once without waiting for a return. The built-in pool may still
+  call the factory. A `null` result means no reference was acquired, including under contention;
+  it does not prove exhaustion. Third-party pools must override the default, which throws
+  `UnsupportedOperationException`.
+- `PoolTracker.lateReleaseCount()` counts releases observed after return across all pools in the
+  class loader. It excludes detached instances and cannot detect a stale release after re-borrow.
+
+## Earlier release notes
+
 The dispatch allocation patch is assigned to [Mongoose 1.1.1](release-notes-1.1.1.md).
 The feed caught-up signal and the at-least-once file feed changes are described in
 [Mongoose 1.1.3 (unreleased)](release-notes-1.1.3.md).
