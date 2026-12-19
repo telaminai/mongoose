@@ -31,6 +31,10 @@ public static class PooledMessage extends BasePoolAware {
 public static class PooledEventSource extends AbstractEventSourceService<PooledMessage> {
     private ObjectPool<PooledMessage> pool;
 
+    public PooledEventSource() {
+        super("pooledSource");
+    }
+
     @ServiceRegistered
     public void setObjectPoolsRegistry(
         ObjectPoolsRegistry objectPoolsRegistry, 
@@ -88,12 +92,26 @@ What it shows:
 
 ## How the framework handles pooling across threads
 
+On a thread that cannot wait for capacity, use the built-in pool's `tryAcquire()` before reading the input:
+
+```java
+var message = pool.tryAcquire();
+if (message == null) {
+    return; // yield; retry on a later turn without advancing the source
+}
+// Fill message and publish once. Release it yourself if abandoned before hand-off.
+```
+
+This is not a per-subscriber isolation guarantee. The factory can still run. Use a bounded factory and
+handle exhaustion according to the feed policy. A failed reset retires the instance rather than recycling dirty data.
+
 - When you publish a pooled object, the reference that `acquire()` gave you passes to the publisher. The publisher takes one
   reference for each queue it offers the object to, and only then drops its own. Each queue's consumer drops its reference
   after the object has been dispatched to every processor on that queue.
 - The sender does not need to call releaseReference() after publishing. The object is returned to the pool by the release
   that takes the count to zero, whichever holder that is (a queue's consumer, or the publisher when no queue took it).
-- When event caching is enabled, a published pooled object is cached as a String snapshot and holds no reference. An object
+- When logging a live publish, a bare pooled object becomes a String snapshot. A named envelope containing pooled data
+  is refused instead: pass an independent snapshot. The refused publish consumes its reference; do not release it again. An object
   given to `cache()` is detached from the pool (via removeFromPool) and cached as-is, while the pool stages a fresh
   replacement instance; a detached object's references are no longer counted.
 - Calls to returnToPool() are safe and idempotent; the object is returned only once the reference count reaches zero.
@@ -108,8 +126,9 @@ What it shows:
   may be
   reclaimed and reused by the framework after the cycle completes. If you need to keep data, copy out the fields you
   require.
-- If you manually pass the object to other components that outlive the event cycle, those components MUST call
-  acquireReference() when they take ownership and releaseReference() when finished.
+- When passing ownership to an additional component, reserve its reference with `acquireReference()`
+  **before** making the object visible. Release each reference exactly once, including abandoned offers.
+  An old alias cannot distinguish a later borrow. Unsubscribe a reader before closing it.
 
 ## Troubleshooting tips
 

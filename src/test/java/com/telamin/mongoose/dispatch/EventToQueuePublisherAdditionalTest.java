@@ -23,6 +23,36 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class EventToQueuePublisherAdditionalTest {
 
+    @Test
+    void bindingStepsAdvertisePriorityBeforeWaitingForBusyFeed() throws Exception {
+        var publisher = new EventToQueuePublisher<Object>("binding");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(8);
+        publisher.addTargetQueue(queue, "first");
+        var lockField = EventToQueuePublisher.class.getDeclaredField("publishLock");
+        var countField = EventToQueuePublisher.class.getDeclaredField("subscriberChangesWaiting");
+        lockField.setAccessible(true);
+        countField.setAccessible(true);
+        Object lock = lockField.get(publisher);
+        var waiting = (java.util.concurrent.atomic.AtomicInteger) countField.get(publisher);
+        for (Runnable bind : new Runnable[]{
+                () -> publisher.latched("first"),
+                () -> publisher.bindContainment("first", () -> false, () -> 0),
+                () -> publisher.bindAcknowledgementPoint(queue, queue::removedCount),
+                () -> publisher.bindOverloadExtras("first", null, null, null, null, null)}) {
+            var work = new java.util.concurrent.FutureTask<Void>(bind, null);
+            var binder = new Thread(work);
+            synchronized (lock) {
+                binder.start();
+                long deadline = System.nanoTime() + 1_000_000_000L;
+                while (binder.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.yield();
+                assertEquals(Thread.State.BLOCKED, binder.getState());
+                assertEquals(1, waiting.get());
+            }
+            work.get(1, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(0, waiting.get());
+        }
+    }
+
     static class CapturingReporter implements ErrorReporter {
         final List<ErrorEvent> events = new CopyOnWriteArrayList<>();
         @Override public void addListener(com.telamin.mongoose.service.error.ErrorListener listener) { }

@@ -201,7 +201,9 @@ public class PooledEventLifetimeTest {
         publisher.addTargetQueue(q, "late");
         assertDoesNotThrow(publisher::dispatchCachedEventLog);
         assertSame(cached, q.poll());
+        long before = PoolTracker.lateReleaseCount();
         cached.getPoolTracker().releaseReference();
+        assertEquals(before, PoolTracker.lateReleaseCount());
         assertEquals(11, cached.payload, "a detached item is never reset or recycled");
     }
 
@@ -215,7 +217,9 @@ public class PooledEventLifetimeTest {
         msg.getPoolTracker().releaseReference();
         assertEquals(1, pool.availableCount(), "returned on the last release, with no returnToPool call");
         // a late release after the return is tolerated: no underflow, and the object is not offered twice
+        long before = PoolTracker.lateReleaseCount();
         msg.getPoolTracker().releaseReference();
+        assertEquals(before + 1, PoolTracker.lateReleaseCount());
         msg.getPoolTracker().returnToPool();
         assertEquals(0, msg.getPoolTracker().currentRefCount());
         assertEquals(1, pool.availableCount());

@@ -15,10 +15,8 @@ import com.telamin.mongoose.service.pool.impl.BasePoolAware;
 
 /**
  * End-to-end example that boots a MongooseServer and uses an EventSource that
- * acquires messages from the global ObjectPool using try-with-resources. The
- * default PoolAware.close() releases the caller's reference and attempts to
- * return to the pool, while the pipeline (queues/consumers) holds and releases
- * its own references.
+ * transfers each acquired message to the publisher. Do not use try-with-resources
+ * around publication: closing the message would release a reference you no longer own.
  * <p>
  * Run from your IDE by executing main().
  */
@@ -37,8 +35,7 @@ public class PoolEventSourceServerExample {
     }
 
     /**
-     * EventSource that publishes pooled messages. It uses try-with-resources to
-     * ensure the origin reference is dropped on scope exit.
+     * EventSource that transfers pooled messages to the framework.
      */
     public static class PooledEventSource extends AbstractEventSourceService<PooledMessage> {
         private ObjectPool<PooledMessage> pool;
@@ -58,9 +55,7 @@ public class PoolEventSourceServerExample {
         }
 
         /**
-         * Publish a message value using try-with-resources. The PoolAware.close()
-         * drops the origin reference and attempts to return to pool; queued/consumer
-         * references keep the object alive until fully processed.
+         * After publish, do not touch or release the message.
          */
         public void publish(long value) {
             PooledMessage msg = pool.acquire();

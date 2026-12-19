@@ -11,6 +11,7 @@ import lombok.ToString;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -23,6 +24,14 @@ import java.util.function.Consumer;
  */
 @ToString
 public final class PoolTracker<T extends PoolAware> {
+    private static final AtomicLong LATE_RELEASES = new AtomicLong();
+
+    /** Across all pools in this class loader. Cannot detect a stale release after re-borrow. */
+    public static long lateReleaseCount() { return LATE_RELEASES.get(); }
+
+    private void recordLateRelease() {
+        if (!detached) LATE_RELEASES.incrementAndGet();
+    }
 
     private volatile ObjectPool<T> pool;
     private volatile T owner;
@@ -70,6 +79,7 @@ public final class PoolTracker<T extends PoolAware> {
         }
         // If already returned, acquiring is invalid
         if (returned.get()) {
+            if (detached) return; // a concurrent cache holder detached during this call
             throw new IllegalStateException("Cannot acquire reference: object already returned to pool");
         }
         ensureInitialised();
@@ -92,6 +102,7 @@ public final class PoolTracker<T extends PoolAware> {
      */
     public void releaseReference() {
         if (detached || returned.get()) {
+            recordLateRelease();
             return;
         }
         ensureInitialised();
@@ -99,9 +110,10 @@ public final class PoolTracker<T extends PoolAware> {
             int current = refCount.get();
             if (current <= 0) {
                 if (returned.get()) {
+                    recordLateRelease();
                     return; // raced with the release that returned it: a late release
                 }
-                throw new IllegalStateException("PoolTracker underflow: release called more times than acquired: " + owner);
+                throw new IllegalStateException("PoolTracker underflow: " + Objects.toIdentityString(owner));
             }
             if (refCount.compareAndSet(current, current - 1)) {
                 if (current == 1) {
@@ -142,14 +154,18 @@ public final class PoolTracker<T extends PoolAware> {
      */
     public void removeFromPool() {
         ensureInitialised();
-        // Mark returned to prevent any future return attempts
+        pool.removeFromPool(owner);
+    }
+
+    // Two holders may independently cache the same item. Only one inherits
+    // its capacity reservation. Never hold this monitor across the factory.
+    synchronized boolean claimDetach(ObjectPool<?> source, PoolAware item) {
+        if (source != pool || item != owner) throw new IllegalArgumentException("Wrong pool or owner");
+        if (detached) return false;
+        if (returned.get()) throw new IllegalStateException("Cannot detach a returned instance");
         detached = true;
         returned.set(true);
-        final ObjectPool<T> p = pool;
-        final T toDetach = owner;
-        if (p != null && toDetach != null) {
-            p.removeFromPool(toDetach);
-        }
+        return true;
     }
 
     private void ensureInitialised() {

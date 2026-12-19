@@ -590,6 +590,9 @@ public class EventFlowManager {
         Objects.requireNonNull(eventMapperSupplier, "no EventMapper registered for type:" + type);
 
         EventSource_QueuePublisher<T> sourcePublisher = getEventSourceQueuePublisherOrThrow(eventSourceKey);
+        sourcePublisher.queuePublisher().checkBindingChange();
+        // A failing user factory must not leave a target or a phantom reader owning the backlog.
+        EventToInvokeStrategy strategy = Objects.requireNonNull(eventMapperSupplier.get(), "null event mapper");
 
         // create or re-use a target queue
         EventSourceKey_Subscriber<T> keySubscriber = new EventSourceKey_Subscriber<>(eventSourceKey, subscriber);
@@ -602,12 +605,12 @@ public class EventFlowManager {
         var groupAudit = subscriber instanceof com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent group
                 ? group.control().audit() : null;
         EventToQueuePublisher<T> queuePublisher = sourcePublisher.queuePublisher();
-        queuePublisher.addTargetQueue(eventQueue, name, drops, groupAudit, subscriber.roleName(), path);
         // #79 M3: overload counters per queue, and in RECORD mode the drop marks its reader turns into Dropped entries
         DropMarks dropMarks = replayConfig.mode() == ReplayConfig.Mode.RECORD ? new DropMarks() : null;
-        queuePublisher.bindOverloadExtras(name, countersService.queueRefusalCounter(path),
-                countersService.queueBlockCounter(path), countersService.queueBlockedNanosGauge(path),
-                countersService.queueBlockedMaxNanosGauge(path), dropMarks);
+        var refusals = countersService.queueRefusalCounter(path);
+        var blocks = countersService.queueBlockCounter(path);
+        var blockedNanos = countersService.queueBlockedNanosGauge(path);
+        var maxBlocked = countersService.queueBlockedMaxNanosGauge(path);
         if (healthService != null) {
             queueDropChecks.compute(keySubscriber, (key, existing) -> {
                 if (existing == null) existing = new QueueDropCheck(healthService.registerCheck(eventSourceKey.sourceName(),
@@ -647,6 +650,8 @@ public class EventFlowManager {
             });
         }
 
+        queuePublisher.addTargetQueue(eventQueue, name, drops, groupAudit, subscriber.roleName(), path);
+        queuePublisher.bindOverloadExtras(name, refusals, blocks, blockedNanos, maxBlocked, dropMarks);
         Runnable unsubscribe = createUnsubscribeAction(sourcePublisher, name, keySubscriber);
 
         ReaderCount count = readersByKey.computeIfAbsent(new EventSubscriptionKey<>(eventSourceKey, type), k -> new ReaderCount());
@@ -671,13 +676,14 @@ public class EventFlowManager {
         // a reader's unsubscribe action can run more than once (a second deregistration with no listeners left): it
         // releases its share of the queue's binding once only (review 3, item 3)
         java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean drainOnClose = new java.util.concurrent.atomic.AtomicBoolean(true);
         Runnable unsubscribeAndUnbind = () -> {
-            boolean lastOfQueue = false;
-            if (released.compareAndSet(false, true)) {
-                synchronized (queueBindings) {
-                    lastOfQueue = --binding.bindings == 0;
-                    if (lastOfQueue) queueBindings.remove(eventQueue, binding);
-                }
+            if (!released.compareAndSet(false, true)) return;
+            boolean lastOfQueue;
+            synchronized (queueBindings) {
+                lastOfQueue = --binding.bindings == 0;
+                drainOnClose.set(lastOfQueue);
+                if (lastOfQueue) queueBindings.remove(eventQueue, binding);
             }
             // the queue itself stays the group's queue for the feed while another of its bindings reads it
             unsubscribe.run();
@@ -688,8 +694,10 @@ public class EventFlowManager {
                 if (checkpoint.binding == binding) checkpoint.binding = null;
             }
         };
-        var reader = new EventQueueToEventProcessorAgent(eventQueue, eventMapperSupplier.get(), name, eventSourceKey.sourceName(),
+        var reader = new EventQueueToEventProcessorAgent(eventQueue, strategy, name, eventSourceKey.sourceName(),
                 type.name()).withUnsubscribeAction(unsubscribeAndUnbind).withDropMarks(dropMarks)
+                .withBindingGuard(queuePublisher::checkBindingChange)
+                .withBacklogOwnership(drainOnClose::get)
                 .withDispatchedCounter(dispatched).withCompletionFailureCounter(queuePublisher::completionFailed);
         queuePublisher.bindContainment(name, () -> reader.failureFenced()
                 || (subscriber instanceof com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent group

@@ -8,13 +8,12 @@ package com.telamin.mongoose.dutycycle;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.annotations.feature.Experimental;
 import com.telamin.fluxtion.runtime.event.BroadcastEvent;
-import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
 import com.telamin.mongoose.replay.GroupRecorder;
 import com.telamin.mongoose.replay.JournalledItem;
 import com.telamin.mongoose.replay.ReplayRoute;
 import com.telamin.mongoose.service.EventToInvokeStrategy;
-import com.telamin.mongoose.service.pool.PoolAware;
+import static com.telamin.mongoose.internal.QueuePayload.queuedTrackerOf;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -32,6 +31,8 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     private final Logger logger;
     private com.telamin.mongoose.dispatch.RetryPolicy retryPolicy = com.telamin.mongoose.dispatch.RetryPolicy.defaultProcessingPolicy();
     private Runnable unsubscribeAction;
+    private Runnable bindingGuard;
+    private java.util.function.BooleanSupplier ownsBacklog = () -> true;
     private ProcessorDispatchException terminalFailure;
     /** Last receiver removed: leave queued commands/resources for onClose, never drain into an empty strategy. */
     private boolean drainDisabled;
@@ -115,7 +116,8 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         final int batchLimit = 64;
         Object event;
         boolean marking = recorder != null && dropMarks != null;
-        while (processed < batchLimit && (!marking || markDropsThen()) && (event = inputQueue.poll()) != null) {
+        while (processed < batchLimit && (!marking || markDropsThen()) && !drainDisabled
+                && (event = inputQueue.poll()) != null) {
             // a drop marked after the check above but before this item was offered precedes it: mark it first, so the
             // Dropped entry lands exactly where the items were lost (review of 1d925ee, finding 7)
             if (marking) markDrops(inputQueue.removedCount() - 1);
@@ -129,7 +131,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
             }
             // this queue's reference to a pooled event is held until every processor has been given it (released in
             // the finally below, so a failure that escapes the retry loop cannot leak it)
-            PoolTracker<?> tracker = trackerOf(event);
+            PoolTracker<?> tracker = queuedTrackerOf(event);
             failureMarks = null;    // RECORD: the processors whose input of this item is marked Failed, so far
             try {
                 // Replay OFF pays one instanceof and one null check here (measured: DispatchPathJmh). A journalled item
@@ -442,6 +444,8 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                 if (tracker != null) {
                     try {
                         tracker.releaseReference();
+                    } catch (VirtualMachineError fatal) {
+                        throw fatal;
                     } catch (Throwable t) {
                         String why = "pooled event reference release failed: agent=" + name + ", error=" + t;
                         logger.severe(why);
@@ -697,6 +701,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     @Override
     public void onClose() {
         logger.info("onClose");
+        if (!ownsBacklog.getAsBoolean()) return;
         // Its producer has been detached (or stopped at server shutdown). Discarding the reader must release the
         // references held by its abandoned backlog, including wrappers, rather than exhaust the source's pool.
         Object event;
@@ -711,7 +716,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                     logger.warning("failed to deliver abandoned admin command refusal: " + refused);
                 }
             }
-            PoolTracker<?> tracker = trackerOf(event);
+            PoolTracker<?> tracker = queuedTrackerOf(event);
             if (tracker != null) {
                 try {
                     tracker.releaseReference();
@@ -755,8 +760,21 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         return this;
     }
 
+    /** Reject reentrant subscription changes before mutating either side of the binding. */
+    public EventQueueToEventProcessorAgent withBindingGuard(Runnable guard) {
+        bindingGuard = guard;
+        return this;
+    }
+
+    /** A removed callback must not discard work belonging to a surviving reader of the same queue. */
+    public EventQueueToEventProcessorAgent withBacklogOwnership(java.util.function.BooleanSupplier ownsBacklog) {
+        this.ownsBacklog = java.util.Objects.requireNonNull(ownsBacklog);
+        return this;
+    }
+
     @Override
     public int registerProcessor(DataFlow eventProcessor) {
+        if (bindingGuard != null) bindingGuard.run();
         logger.info("registerProcessor: " + eventProcessor);
         eventToInvokeStrategy.registerProcessor(eventProcessor);
         subscribed.add(eventProcessor);
@@ -767,6 +785,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
 
     @Override
     public int deregisterProcessor(DataFlow eventProcessor) {
+        if (bindingGuard != null) bindingGuard.run();
         logger.info("deregisterProcessor: " + eventProcessor);
         eventToInvokeStrategy.deregisterProcessor(eventProcessor);
         subscribed.remove(eventProcessor);
@@ -793,31 +812,4 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         return eventToInvokeStrategy.registeredProcessors();
     }
 
-    private PoolTracker<?> trackerOf(Object event) {
-        if (event == null) return null;
-        Object candidate = event;
-        if (candidate instanceof com.telamin.mongoose.dispatch.PositionedItem positioned) {
-            candidate = positioned.item();
-        }
-        if (candidate instanceof JournalledItem journalled) { // any group: see doWork
-            candidate = journalled.item();
-        }
-        if (candidate instanceof ReplayRecord rr) {
-            candidate = rr.getEvent();
-        }
-        if (candidate instanceof BroadcastEvent be) {
-            candidate = be.getEvent();
-        }
-        // If the current candidate is already PoolAware, prefer its tracker (future-proof for pooled wrappers)
-        if (candidate instanceof PoolAware paDirect) {
-            return paDirect.getPoolTracker();
-        }
-        if (candidate instanceof NamedFeedEvent<?> nfe) {
-            Object data = nfe.data();
-            if (data instanceof PoolAware pa) {
-                return pa.getPoolTracker();
-            }
-        }
-        return null;
-    }
 }
