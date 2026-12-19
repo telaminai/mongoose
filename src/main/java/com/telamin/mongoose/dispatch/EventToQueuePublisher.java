@@ -2340,7 +2340,7 @@ public class EventToQueuePublisher<T> {
         } catch (Throwable t) {
             // the input is not published: drop the reference handed over with it, or a pooled input leaks and the
             // pool runs dry (review of #63)
-            if (wrapped != null) wrapped.releaseReference();
+            if (wrapped != null) releaseAfterMappingFailure(wrapped, t);
             else if (item instanceof PoolAware) releaseUnpublished(item);
             log.severe("data mapping (" + context + ") failed: publisher=" + name + ", nextSequenceNumber=" + (sequenceNumber + 1) + ", error=" + t);
             com.telamin.mongoose.service.error.ErrorReporting.report(
@@ -2373,6 +2373,16 @@ public class EventToQueuePublisher<T> {
             }
         }
         return mapped;
+    }
+
+    // Use the owner captured before mapping: the mapper may already have cleared the envelope.
+    private static void releaseAfterMappingFailure(PoolTracker<?> owner, Throwable mappingFailure) {
+        try {
+            owner.releaseReference();
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (cleanupFailure != mappingFailure) cleanupFailure.addSuppressed(mappingFailure);
+            throw cleanupFailure;
+        }
     }
 
     /** Releases the reference handed over with a pooled item that is not published; a failed release is reported. */

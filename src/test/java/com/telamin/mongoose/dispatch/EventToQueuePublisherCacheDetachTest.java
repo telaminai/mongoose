@@ -224,6 +224,30 @@ public class EventToQueuePublisherCacheDetachTest {
     }
 
     @Test
+    void failedEnvelopeCleanupPreservesMappingFailure() {
+        var mapping = new IllegalArgumentException("mapping");
+        var reset = new AssertionError("reset");
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, item -> {
+            if (item.payload == 7) throw reset;
+        }, 1, 1);
+        var publisher = new EventToQueuePublisher<Object>("map");
+        var input = pool.acquire();
+        input.payload = 7;
+        var envelope = new NamedFeedEventImpl<PooledMsg>("in").data(input);
+        publisher.setDataMapper(item -> {
+            envelope.data(null);
+            throw mapping;
+        });
+
+        assertSame(reset, assertThrows(AssertionError.class, () -> publisher.publish(envelope)));
+        assertArrayEquals(new Throwable[]{mapping}, reset.getSuppressed());
+        var replacement = pool.tryAcquire();
+        assertNotNull(replacement);
+        assertNotSame(input, replacement);
+        replacement.getPoolTracker().releaseReference();
+    }
+
+    @Test
     void mappingAwayOrRejectingANamedInputReleasesItsPayload() {
         var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, null, 1);
         var publisher = new EventToQueuePublisher<Object>("map");
