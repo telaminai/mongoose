@@ -1097,7 +1097,7 @@ public class EventToQueuePublisher<T> {
     /** Attach the M3 counters and, in RECORD mode, the drop marks to the binding named {@code queueName}. */
     void bindOverloadExtras(String queueName, MongooseCounter refusals, MongooseCounter blocks,
                             MongooseCounter blockedNanos, MongooseCounter blockedMaxNanos, DropMarks marks) {
-        synchronized (publishLock) {
+        bindSubscriber(() -> {
             for (var e : queueDrops.entrySet()) {
                 if (!e.getKey().name().equals(queueName)) continue;
                 QueueDrops b = e.getValue();
@@ -1107,7 +1107,7 @@ public class EventToQueuePublisher<T> {
                 b.blockedMaxNanosGauge = blockedMaxNanos;
                 b.dropMarks = marks;
             }
-        }
+        });
     }
 
     /** The feed-level downgrade counter (decision: counters for downgrades). */
@@ -1166,6 +1166,19 @@ public class EventToQueuePublisher<T> {
         }
     }
 
+    // The queue is already visible but cannot drain until its reader finishes
+    // binding. Give these cold changes the same priority as add/remove.
+    private void bindSubscriber(Runnable change) {
+        subscriberChangesWaiting.incrementAndGet();
+        try {
+            synchronized (publishLock) {
+                change.run();
+            }
+        } finally {
+            subscriberChangesWaiting.decrementAndGet();
+        }
+    }
+
     // ---- delivery (docs/design/feed-delivery.md) ----
 
     /**
@@ -1187,10 +1200,10 @@ public class EventToQueuePublisher<T> {
      */
     public void bindAcknowledgementPoint(OneToOneConcurrentArrayQueue<Object> queue, java.util.function.LongSupplier processed) {
         java.util.Objects.requireNonNull(processed, "processed must be non-null");
-        synchronized (publishLock) {
+        bindSubscriber(() -> {
             AckPoint point = ackPoints.get(queue);
             if (point != null) point.processed = processed;
-        }
+        });
     }
 
     /** The distinct physical target queues, for the acknowledgement snapshot. Under the lock. */
@@ -1796,7 +1809,7 @@ public class EventToQueuePublisher<T> {
     /** Bind group death and quarantine to blocking admission; predicates must be nonblocking volatile reads. */
     public void bindContainment(String queueName, java.util.function.BooleanSupplier unavailable,
                                 java.util.function.LongSupplier fenceVersion) {
-        synchronized (publishLock) {
+        bindSubscriber(() -> {
             queueDrops.forEach((q, b) -> {
                 if (q.name().equals(queueName)) {
                     b.unavailable = unavailable;
@@ -1805,7 +1818,7 @@ public class EventToQueuePublisher<T> {
                     if (point != null) point.unavailable = unavailable;
                 }
             });
-        }
+        });
     }
 
     /**
