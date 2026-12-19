@@ -64,9 +64,9 @@ configured core.
 Key code paths:
 
 - [CoreAffinity.java]({{source_root}}/main/java/com/telamin/mongoose/internal/CoreAffinity.java)
-- [MongooseServer.java#resolveCoreIdForAgentName]({{source_root}}/main/java/com/telamin/mongoose/MongooseServer.java#L726)
-- [ComposingEventProcessorAgent.java#onStart]({{source_root}}/main/java/com/telamin/mongoose/dutycycle/ComposingEventProcessorAgent.java#L233)
-- [ComposingServiceAgent.java#onStart]({{source_root}}/main/java/com/telamin/mongoose/dutycycle/ComposingServiceAgent.java#L89)
+- [MongooseServer.java#resolveCoreIdForAgentName](https://github.com/telaminai/mongoose/blob/ba189b6975748a87f2cd671b4ab02ddcf6f11930/src/main/java/com/telamin/mongoose/MongooseServer.java#L2258)
+- [ComposingEventProcessorAgent.java#onStart](https://github.com/telaminai/mongoose/blob/ba189b6975748a87f2cd671b4ab02ddcf6f11930/src/main/java/com/telamin/mongoose/dutycycle/ComposingEventProcessorAgent.java#L570)
+- [ComposingServiceAgent.java#onStart](https://github.com/telaminai/mongoose/blob/ba189b6975748a87f2cd671b4ab02ddcf6f11930/src/main/java/com/telamin/mongoose/dutycycle/ComposingServiceAgent.java#L96)
 
 ## 3) Enable OS‑level pinning (optional)
 
