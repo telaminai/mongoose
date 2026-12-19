@@ -183,8 +183,15 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
      * with another, keeping the effective pool size constant.
      */
     public void removeFromPool(T t) {
-        // Create a replacement instance and offer to a partition free list
-        T replacement = factory.get();
+        if (!t.getPoolTracker().claimDetach(this, t)) return;
+        T replacement;
+        try {
+            replacement = createReserved();
+        } catch (Throwable failure) {
+            // Detachment is committed. The next acquisition can create lazily.
+            reportFailure("Detached instance; replacement creation failed", failure);
+            return;
+        }
         int idx = partitionForObject(replacement);
         while (!freePartitions[idx].offer(replacement)) {
             idx = (idx + 1) & mask;

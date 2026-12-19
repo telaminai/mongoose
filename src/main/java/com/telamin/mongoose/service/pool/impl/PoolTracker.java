@@ -142,14 +142,18 @@ public final class PoolTracker<T extends PoolAware> {
      */
     public void removeFromPool() {
         ensureInitialised();
-        // Mark returned to prevent any future return attempts
+        pool.removeFromPool(owner);
+    }
+
+    // Two holders may independently cache the same item. Only one inherits
+    // its capacity reservation. Never hold this monitor across the factory.
+    synchronized boolean claimDetach(ObjectPool<?> source, PoolAware item) {
+        if (source != pool || item != owner) throw new IllegalArgumentException("Wrong pool or owner");
+        if (detached) return false;
+        if (returned.get()) throw new IllegalStateException("Cannot detach a returned instance");
         detached = true;
         returned.set(true);
-        final ObjectPool<T> p = pool;
-        final T toDetach = owner;
-        if (p != null && toDetach != null) {
-            p.removeFromPool(toDetach);
-        }
+        return true;
     }
 
     private void ensureInitialised() {

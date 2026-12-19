@@ -2,6 +2,9 @@
 package com.telamin.mongoose.service.pool.impl;
 
 import org.junit.jupiter.api.Test;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -28,6 +31,54 @@ class PoolFailurePathsTest {
         assertSame(first, pool.tryAcquire());
         first.release();
         assertEquals(3, calls.get());
+    }
+
+    @Test
+    void twoHoldersDetachOnlyOnce() throws Exception {
+        var calls = new AtomicInteger();
+        var pool = new ObjectPoolManager<>(() -> {
+            calls.incrementAndGet();
+            return new Item();
+        }, null, 2, 1);
+        Item shared = pool.acquire();
+        Item other = pool.acquire();
+        var tracker = shared.getPoolTracker();
+        tracker.acquireReference();
+        var start = new CyclicBarrier(2);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var task = worker.submit(() -> {
+                start.await(2, TimeUnit.SECONDS);
+                tracker.removeFromPool();
+                return null;
+            });
+            start.await(2, TimeUnit.SECONDS);
+            pool.removeFromPool(shared);
+            task.get(2, TimeUnit.SECONDS);
+        }
+        assertEquals(3, calls.get());
+        assertEquals(1, pool.availableCount());
+        other.release();
+        assertEquals(2, pool.availableCount());
+        assertThrows(IllegalStateException.class, () -> pool.removeFromPool(other));
+    }
+
+    @Test
+    void failedReplacementLeavesOriginalDetachedAndPermitReusable() {
+        var calls = new AtomicInteger();
+        var pool = new ObjectPoolManager<>(() -> {
+            if (calls.incrementAndGet() == 2) throw new IllegalArgumentException("replacement");
+            return new Item();
+        }, null, 1, 1);
+        Item original = pool.acquire();
+        original.getPoolTracker().removeFromPool();
+        original.getPoolTracker().removeFromPool();
+        original.release();
+        assertEquals(0, pool.availableCount());
+        Item next = pool.tryAcquire();
+        assertNotNull(next);
+        assertNotSame(original, next);
+        assertNull(pool.tryAcquire());
+        next.release();
     }
 
     @Test
