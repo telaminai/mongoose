@@ -31,6 +31,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
     private final Logger logger;
     private com.telamin.mongoose.dispatch.RetryPolicy retryPolicy = com.telamin.mongoose.dispatch.RetryPolicy.defaultProcessingPolicy();
     private Runnable unsubscribeAction;
+    private Runnable bindingGuard;
     private java.util.function.BooleanSupplier ownsBacklog = () -> true;
     private ProcessorDispatchException terminalFailure;
     /** Last receiver removed: leave queued commands/resources for onClose, never drain into an empty strategy. */
@@ -759,6 +760,12 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         return this;
     }
 
+    /** Reject reentrant subscription changes before mutating either side of the binding. */
+    public EventQueueToEventProcessorAgent withBindingGuard(Runnable guard) {
+        bindingGuard = guard;
+        return this;
+    }
+
     /** A removed callback must not discard work belonging to a surviving reader of the same queue. */
     public EventQueueToEventProcessorAgent withBacklogOwnership(java.util.function.BooleanSupplier ownsBacklog) {
         this.ownsBacklog = java.util.Objects.requireNonNull(ownsBacklog);
@@ -767,6 +774,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
 
     @Override
     public int registerProcessor(DataFlow eventProcessor) {
+        if (bindingGuard != null) bindingGuard.run();
         logger.info("registerProcessor: " + eventProcessor);
         eventToInvokeStrategy.registerProcessor(eventProcessor);
         subscribed.add(eventProcessor);
@@ -777,6 +785,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
 
     @Override
     public int deregisterProcessor(DataFlow eventProcessor) {
+        if (bindingGuard != null) bindingGuard.run();
         logger.info("deregisterProcessor: " + eventProcessor);
         eventToInvokeStrategy.deregisterProcessor(eventProcessor);
         subscribed.remove(eventProcessor);

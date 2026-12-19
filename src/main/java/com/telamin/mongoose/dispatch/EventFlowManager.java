@@ -590,6 +590,7 @@ public class EventFlowManager {
         Objects.requireNonNull(eventMapperSupplier, "no EventMapper registered for type:" + type);
 
         EventSource_QueuePublisher<T> sourcePublisher = getEventSourceQueuePublisherOrThrow(eventSourceKey);
+        sourcePublisher.queuePublisher().checkBindingChange();
         // A failing user factory must not leave a target or a phantom reader owning the backlog.
         EventToInvokeStrategy strategy = Objects.requireNonNull(eventMapperSupplier.get(), "null event mapper");
 
@@ -695,6 +696,7 @@ public class EventFlowManager {
         };
         var reader = new EventQueueToEventProcessorAgent(eventQueue, strategy, name, eventSourceKey.sourceName(),
                 type.name()).withUnsubscribeAction(unsubscribeAndUnbind).withDropMarks(dropMarks)
+                .withBindingGuard(queuePublisher::checkBindingChange)
                 .withBacklogOwnership(drainOnClose::get)
                 .withDispatchedCounter(dispatched).withCompletionFailureCounter(queuePublisher::completionFailed);
         queuePublisher.bindContainment(name, () -> reader.failureFenced()

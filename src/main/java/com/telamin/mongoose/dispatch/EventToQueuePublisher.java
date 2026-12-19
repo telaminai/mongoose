@@ -1283,7 +1283,8 @@ public class EventToQueuePublisher<T> {
             if (withoutRoom(OverloadSettings::neverDrop, 0, true) != null) {
                 return pause();
             }
-            if (tracked && pendingAcks.full()) {
+            // Replaying the cache and draining deferred operations may have removed the last reader.
+            if (tracked && (pendingAcks.full() || consumersUnavailable() != null)) {
                 return pause();
             }
             paused = false;
@@ -2635,10 +2636,10 @@ public class EventToQueuePublisher<T> {
     public record NamedQueue(String name, OneToOneConcurrentArrayQueue<Object> targetQueue) {
     }
 
-    private void checkBindingChange() {
+    void checkBindingChange() {
         // Other threads wait on publishLock. A callback on this thread cannot invalidate
         // the set of consumers between checking room and recording their acknowledgement points.
-        if (committing && committer != null) {
+        if (Thread.holdsLock(publishLock) && committing && committer != null) {
             throw new IllegalStateException("Change positioned feed subscriptions outside publication callbacks");
         }
     }

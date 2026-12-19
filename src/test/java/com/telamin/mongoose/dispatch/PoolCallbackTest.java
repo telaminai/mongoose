@@ -104,6 +104,60 @@ class PoolCallbackTest {
     }
 
     @Test
+    void rejectedDeregistrationLeavesTheLiveReaderIntact() {
+        var manager = new EventFlowManager();
+        var pub = manager.registerEventSource("feed", new ProcessingCheckpointRebindTest.NoSource());
+        var sink = new ProcessingCheckpointRebindTest.Sink();
+        var reader = (EventQueueToEventProcessorAgent) manager.getMappingAgent(new EventSourceKey<String>("feed"),
+                CallBackType.ON_EVENT_CALL_BACK, new ProcessingCheckpointRebindTest.Group());
+        reader.registerProcessor(sink);
+        pub.acknowledgeWith(new SourceCommitter<Object>() {
+            public void acknowledged(long sequence, Object position) { acknowledged.add(position); }
+        });
+        pub.setDataMapper(item -> {
+            assertThrows(IllegalStateException.class, () -> reader.deregisterProcessor(sink));
+            return item;
+        });
+        pub.startComplete();
+        assertTrue(pub.tryPublish("outer", 10L));
+        assertEquals(1, reader.listenerCount());
+        assertEquals(1, reader.doWork());
+        assertEquals(List.of("outer"), sink.got);
+        pub.pollAcknowledgements();
+        assertEquals(List.of(10L), acknowledged);
+        reader.deregisterProcessor(sink);
+        assertEquals(0, pub.liveConsumers());
+    }
+
+    @Test
+    void targetRemovedByDeferredMappingDuringFlushPausesTheNextPosition() {
+        publisher.setCacheEventLog(true);
+        publisher.addTargetQueue(queue, "only", new MongooseCounter() {
+            public long increment() { publisher.publish("remove"); return 1; }
+            public long incrementRelease() { return increment(); }
+            public void setOrdered(long value) {}
+            public long get() { return 0; }
+        }, null, null, "only");
+        trackPositions();
+        publisher.setDataMapper(item -> {
+            if (!"remove".equals(item)) return item;
+            publisher.removeTargetQueueByName("only");
+            return null;
+        });
+        publisher.startComplete();
+        queue.add("one");
+        queue.add("two");
+        publisher.cache("A");
+        var pool = Pools.SHARED.getOrCreate(Message.class, Message::new, null, 1, 1);
+        var message = pool.acquire();
+        assertFalse(publisher.tryPublish(message, 10L));
+        assertEquals(0, publisher.pollAcknowledgements());
+        assertEquals(0, pool.availableCount());
+        message.getPoolTracker().releaseReference();
+        assertEquals(1, pool.availableCount());
+    }
+
+    @Test
     void cacheFromDropCallbackCannotSuppressHealthyDelivery() {
         var full = new OneToOneConcurrentArrayQueue<Object>(2);
         full.add("one");
