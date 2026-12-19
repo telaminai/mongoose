@@ -104,7 +104,8 @@ final class PendingAcknowledgements {
                 positions[prev] = positions[i];
                 positions[i] = null;
                 size--;
-                undispatchedFrom = size;
+                // Two filtered entries can coalesce behind an earlier, still cached item.
+                advance();
                 return;
             }
         }

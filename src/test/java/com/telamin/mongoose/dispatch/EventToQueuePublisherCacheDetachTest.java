@@ -102,7 +102,7 @@ public class EventToQueuePublisherCacheDetachTest {
     }
 
     @Test
-    void exceptionalJournalDiagnosticsReleaseTheCacheInput() {
+    void journalFailureDoesNotFormatThePayloadOrStrandItsPosition() {
         var pool = Pools.SHARED.getOrCreate(PooledMsg.class, () -> new PooledMsg() {
             @Override public String toString() { throw new IllegalStateException("format"); }
         }, null, 1);
@@ -112,7 +112,19 @@ public class EventToQueuePublisherCacheDetachTest {
             public byte[] encode(Object item) { throw new IllegalArgumentException("codec"); }
             public Object decode(byte[] bytes) { throw new UnsupportedOperationException(); }
         });
-        assertThrows(IllegalStateException.class, () -> publisher.cache(pool.acquire()));
+        var queue = new OneToOneConcurrentArrayQueue<Object>(2);
+        publisher.addTargetQueue(queue, "reader");
+        var positions = new java.util.ArrayList<Object>();
+        publisher.acknowledgeWith(new com.telamin.mongoose.service.delivery.SourceCommitter<Object>() {
+            @Override public void acknowledged(long sequence, Object position) { positions.add(position); }
+        });
+        publisher.cache(pool.acquire(), 10L);
+        assertNotNull(publisher.journalBroken());
+        publisher.startComplete();
+        assertEquals(0, publisher.pollAcknowledgements());
+        assertNotNull(queue.poll());
+        publisher.pollAcknowledgements();
+        assertEquals(java.util.List.of(10L), positions);
         assertEquals(1, pool.availableCount());
     }
 

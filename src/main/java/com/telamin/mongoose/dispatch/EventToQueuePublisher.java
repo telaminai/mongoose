@@ -10,6 +10,7 @@ import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
 import com.telamin.mongoose.internal.NoOpCountersService;
 import static com.telamin.mongoose.internal.QueuePayload.trackerOf;
+import static com.telamin.mongoose.internal.QueuePayload.queuedTrackerOf;
 import com.telamin.mongoose.replay.EventCodec;
 import com.telamin.mongoose.replay.EventJournal;
 import com.telamin.mongoose.replay.JournalledItem;
@@ -45,6 +46,9 @@ import java.util.logging.Level;
 public class EventToQueuePublisher<T> {
 
     private final List<NamedQueue> targetQueues = new CopyOnWriteArrayList<>();
+    /** Under publishLock. Snapshot once per binding change, not once per publication. */
+    @Getter(lombok.AccessLevel.NONE)
+    private NamedQueue[] dispatchTargets = new NamedQueue[0];
     /** Only read on a drop; guarded by publishLock, so delivered events pay no lookup or counter cost. */
     @Getter(lombok.AccessLevel.NONE)
     private final java.util.Map<NamedQueue, QueueDrops> queueDrops = new java.util.HashMap<>();
@@ -195,7 +199,7 @@ public class EventToQueuePublisher<T> {
     private final java.util.Set<String> boundGroups = new java.util.HashSet<>();
     @Getter(lombok.AccessLevel.NONE)
     private boolean cacheReplayWarned;
-    /** True while a commit on a feed with a blocking queue is offering its item; guarded by the publish lock. */
+    /** Protects admission and cache ordering from reentrant callbacks under the publish lock. */
     @Getter(lombok.AccessLevel.NONE)
     private boolean committing;
     /**
@@ -605,6 +609,7 @@ public class EventToQueuePublisher<T> {
         subscriberChangesWaiting.incrementAndGet();
         try {
             synchronized (publishLock) {
+                checkBindingChange();
                 if (!targetQueues.contains(namedQueue)) {
                     QueueDrops binding = new QueueDrops(dropCounter, groupAudit, group, path);
                     binding.settings = overload.forGroup(group);
@@ -1215,6 +1220,7 @@ public class EventToQueuePublisher<T> {
 
     /** The distinct physical target queues, for the acknowledgement snapshot. Under the lock. */
     private void rebuildAckQueues() {
+        dispatchTargets = targetQueues.toArray(NamedQueue[]::new);
         java.util.Set<OneToOneConcurrentArrayQueue<Object>> distinct =
                 java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (NamedQueue q : targetQueues) distinct.add(q.targetQueue());
@@ -1281,13 +1287,19 @@ public class EventToQueuePublisher<T> {
                 return pause();
             }
             paused = false;
-            Object mappedItem = mapItemSafely(item, "publish");
-            if (mappedItem == null) {
-                if (tracked) pendingAcks.addDone(sequenceNumber, position);
+            // Mapping can release an input and call a reset/error listener. Reserve the room
+            // we just checked before that listener can publish another item into the last slot.
+            committing = true;
+            boolean completed = false;
+            try {
+                Object mappedItem = mapItemSafely(item, "publish");
+                if (mappedItem != null) commit(item, mappedItem, tracked, position);
+                else if (tracked) pendingAcks.addDone(sequenceNumber, position);
+                completed = true;
                 return true;
+            } finally {
+                finishCommit(completed);
             }
-            publishMapped(item, mappedItem, tracked, position);
-            return true;
         }
     }
 
@@ -1382,26 +1394,20 @@ public class EventToQueuePublisher<T> {
     }
 
     /**
-     * Cache an item, reserving a positioned one from nesting as a positioned commit is (review R2): the user code the
+     * Reserve every cache operation, including unpositioned detach and replacement: the user code the
      * cache runs (the data mapper, the journal codec, an item's toString) cannot number, cache or publish another item
      * between this one's position and its entry in the event log, nor take its position. A nested tryPublish is told to
      * retry; any other producer operation is deferred until this item is cached, then run in order. Under the lock.
      */
     private void cachePositioned(T item, boolean positioned, Object position) {
-        if (!positioned || committing) {
-            cacheSerialised(item, positioned, position);
-            return;
-        }
         committing = true;
         boolean cached = false;
         try {
-            cacheSerialised(item, true, position);
+            cacheSerialised(item, positioned, position);
             cached = true;
         } finally {
-            committing = false;
-            if (!cached && !drainingDeferred) discardDeferred();
+            finishCommit(cached);
         }
-        if (!drainingDeferred) drainDeferred();
     }
 
     /**
@@ -1938,7 +1944,7 @@ public class EventToQueuePublisher<T> {
         // item's toString) is deferred until the commit completes (external review of d9eec79, finding 1)
         // a feed with positions reserves too: a publish nested in the commit (codec, error listener, toString) must not
         // number and dispatch an item between this item's position and its dispatch (review: nested publish)
-        boolean reserve = (blockingTargets > 0 || committer != null) && !committing;
+        boolean reserve = (blockingTargets > 0 || committer != null || cacheEventLog) && !committing;
         if (!reserve) {
             commit(itemToPublish, mappedItem, positioned, position);
             return;
@@ -1949,22 +1955,28 @@ public class EventToQueuePublisher<T> {
             commit(itemToPublish, mappedItem, positioned, position);
             committed = true;
         } finally {
-            committing = false;
-            if (!committed && !drainingDeferred) {
-                // the commit failed: operations deferred during it are not run; their pooled references are released
-                discardDeferred();
-            }
+            finishCommit(committed);
         }
-        if (!drainingDeferred) {
-            drainDeferred();
-        }
+    }
+
+    private void finishCommit(boolean completed) {
+        committing = false;
+        if (drainingDeferred) return;
+        if (completed) drainDeferred();
+        else discardDeferred();
     }
 
     /** Drop every queued deferred operation, releasing each pooled item's handed-over reference exactly once. */
     private void discardDeferred() {
-        Deferred left;
-        while ((left = deferredDuringCommit.pollFirst()) != null) {
-            if (left.item() != null) releaseUnpublished(left.item());
+        // A release may invoke a reset listener that calls back into the feed.
+        committing = true;
+        try {
+            Deferred left;
+            while ((left = deferredDuringCommit.pollFirst()) != null) {
+                if (left.item() != null) releaseUnpublished(left.item());
+            }
+        } finally {
+            committing = false;
         }
     }
 
@@ -1999,7 +2011,7 @@ public class EventToQueuePublisher<T> {
                 else publishDowngraded((T) op.item(), "publish nested inside a publisher's dispatch");
             }
             case PUBLISH_OR_CACHE -> {
-                if (!startComplete) cacheSerialised((T) op.item(), false, null);
+                if (!startComplete) cachePositioned((T) op.item(), false, null);
                 else if (blockingTargets == 0) publishSerialised((T) op.item());
                 else publishDowngraded((T) op.item(), "publish nested inside a publisher's dispatch");
             }
@@ -2033,6 +2045,8 @@ public class EventToQueuePublisher<T> {
             if (retain && publisherRef != null && mappedItem instanceof NamedFeedEvent<?>) {
                 throw new IllegalArgumentException("Cannot retain a named event with pooled data; publish an independent snapshot");
             }
+            // Formatting can throw. Do it before assigning a sequence or opening an acknowledgement.
+            Object cachedData = retain && publisherRef != null ? String.valueOf(mappedItem) : mappedItem;
             publishCounter.increment();
             sequenceNumber++;
             if (positioned) {
@@ -2046,14 +2060,17 @@ public class EventToQueuePublisher<T> {
                 log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
             }
             if (cache) {
-                // a publish dispatches what was cached first, whatever the policy (a tryPublish flushed it already)
-                dispatchCached(CacheFlush.ALL);
+                // A push cannot force an earlier positioned item through a full PAUSE queue.
+                // Drop the push, not the backlog; a tryPublish already flushed it before admission.
+                if (!dispatchCached(CacheFlush.ALL)) {
+                    for (NamedQueue target : targetQueues) {
+                        recordDrop(target, sequenceNumber, "push blocked by positioned cache backlog");
+                    }
+                    return;
+                }
                 if (retain) {
                     // Store a detached snapshot in the cache to avoid retaining pooled instances: the cache holds no
                     // reference
-                    Object cachedData = publisherRef != null
-                            ? String.valueOf(mappedItem)
-                            : mappedItem;
                     NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
                             .data(cachedData)
                             .sequenceNumber(sequenceNumber);
@@ -2090,7 +2107,7 @@ public class EventToQueuePublisher<T> {
                 return;
             }
             if (!startComplete) {
-                cacheSerialised(item, false, null);
+                cachePositioned(item, false, null);
                 return;
             }
             if (blockingTargets == 0) {
@@ -2112,7 +2129,7 @@ public class EventToQueuePublisher<T> {
                 defer(DeferredKind.CACHE, itemToCache);
                 return;
             }
-            cacheSerialised(itemToCache, false, null);
+            cachePositioned(itemToCache, false, null);
         }
     }
 
@@ -2130,16 +2147,16 @@ public class EventToQueuePublisher<T> {
             if (log.isLoggable(Level.FINE)) {
                 log.fine("listenerCount:" + targetQueues.size() + " sequenceNumber:" + sequenceNumber);
             }
-            sequenceNumber++;
+            long cachedSequence = ++sequenceNumber;
             if (positioned) {
-                pendingAcks.add(sequenceNumber, position);
+                pendingAcks.add(cachedSequence, position);
             } else {
                 position = null;
             }
-            journalItem(mappedItem, sequenceNumber);
+            journalItem(mappedItem, cachedSequence);
             if (!cacheEventLog && positioned) {
                 // nothing will ever hold it: due as soon as what was published before it is
-                pendingAcks.dispatched(sequenceNumber, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
+                pendingAcks.dispatched(cachedSequence, new OneToOneConcurrentArrayQueue<?>[0], new long[0]);
             }
             if (cacheEventLog) {
                 // For explicit cache without publish, detach from pool and store the original instance
@@ -2149,7 +2166,7 @@ public class EventToQueuePublisher<T> {
                 }
                 NamedFeedEventImpl<Object> namedFeedEvent = new NamedFeedEventImpl<>(name)
                         .data(mappedItem)
-                        .sequenceNumber(sequenceNumber);
+                        .sequenceNumber(cachedSequence);
                 eventLog.add(namedFeedEvent);
                 eventLogPositions.add(position);
             }
@@ -2181,7 +2198,9 @@ public class EventToQueuePublisher<T> {
     private void replaySerialised(ReplayRecord record) {
         PoolTracker<?> owner = trackerOf(record);
         try {
-            for (NamedQueue target : targetQueues) {
+            NamedQueue[] snapshot = dispatchTargets;
+            for (NamedQueue target : snapshot) {
+                if (snapshot != dispatchTargets && !stillBound(target)) continue;
                 boolean offered = false;
                 if (owner != null) owner.acquireReference();
                 try {
@@ -2241,7 +2260,7 @@ public class EventToQueuePublisher<T> {
 
     /** How a replay of the cached event log treats a full queue. */
     private enum CacheFlush {
-        /** Every cached item now, dropping after the spin bound for a full queue (the behaviour before PAUSE). */
+        /** Push semantics for unpositioned entries; never force a waiting source position through a full queue. */
         ALL,
         /** Stop, keeping the rest cached, at a PAUSE queue without room; resumed by {@link #flushPaused()}. */
         PAUSE,
@@ -2256,6 +2275,21 @@ public class EventToQueuePublisher<T> {
 
     /** Replay the cached items not yet dispatched; true when none is left. Under the publish lock. */
     private boolean dispatchCached(CacheFlush flush) {
+        if (cacheReadPointer >= eventLog.size()) return true;
+        if (committing) return replayCache(flush);
+        committing = true;
+        boolean completed = false;
+        try {
+            replayCache(flush);
+            completed = true;
+        } finally {
+            finishCommit(completed);
+        }
+        // A deferred callback may have added another item to the log.
+        return cacheReadPointer >= eventLog.size();
+    }
+
+    private boolean replayCache(CacheFlush flush) {
         if (cacheReadPointer < eventLog.size()) {
             if (log.isLoggable(Level.FINE)) {
                 log.fine("publishing cached items cacheReadPointer:" + cacheReadPointer + " eventLog.size():" + eventLog.size());
@@ -2264,7 +2298,8 @@ public class EventToQueuePublisher<T> {
                     : OverloadSettings::neverDrop;
             //send updates
             for (int i = cacheReadPointer, eventLogSize = eventLog.size(); i < eventLogSize; i++) {
-                if (flush != CacheFlush.ALL && (withoutRoom(pausing, 0, true) != null
+                Object position = i < eventLogPositions.size() ? eventLogPositions.get(i) : null;
+                if ((flush != CacheFlush.ALL || position != null) && (withoutRoom(pausing, 0, true) != null
                         || committer != null && consumersUnavailable() != null)) {
                     cacheReadPointer = i;
                     return false;
@@ -2272,8 +2307,7 @@ public class EventToQueuePublisher<T> {
                 NamedFeedEvent<?> cachedFeedEvent = eventLog.get(i);
                 // each cached item with ITS sequence number: it was the current one, which a late subscriber's
                 // catch-up then carried on every cached item (found by the replay spike, R3)
-                dispatch(cachedFeedEvent.data(), cachedFeedEvent.sequenceNumber(),
-                        i < eventLogPositions.size() ? eventLogPositions.get(i) : null);
+                dispatch(cachedFeedEvent.data(), cachedFeedEvent.sequenceNumber(), position);
             }
 
         }
@@ -2373,7 +2407,9 @@ public class EventToQueuePublisher<T> {
             // (#47 re-review B). The feed stops journalling; its items still carry their numbers, so a replay of the
             // recording stops at the first missing one ("the journal holds no ..."), naming the gap, never joining across it
             journalBroken = String.valueOf(failed);
-            String why = "replay journal of feed " + name + " stopped at item #" + seq + " (" + mappedItem + "): " + failed;
+            // Do not invoke user toString() after recording a position: a second failure
+            // would leave the position with neither an offer nor a cache entry.
+            String why = "replay journal of feed " + name + " stopped at item #" + seq + ": " + failed;
             log.severe(why);
             com.telamin.mongoose.service.error.ErrorReporting.report("EventToQueuePublisher:" + name, why, failed,
                     com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
@@ -2428,10 +2464,17 @@ public class EventToQueuePublisher<T> {
         return journalBroken;
     }
 
+    // A listener may remove and rebind the same queue/name. Only the original binding owns this offer.
+    private boolean stillBound(NamedQueue target) {
+        for (NamedQueue current : dispatchTargets) if (current == target) return true;
+        return false;
+    }
+
     private void dispatch(Object mappedItem, long seq, Object position) {
         // writeToQueue acquires one PoolAware reference per queue
-        for (int i = 0, targetQueuesSize = targetQueues.size(); i < targetQueuesSize; i++) {
-            NamedQueue namedQueue = targetQueues.get(i);
+        NamedQueue[] snapshot = dispatchTargets;
+        for (NamedQueue namedQueue : snapshot) {
+            if (snapshot != dispatchTargets && !stillBound(namedQueue)) continue;
             OneToOneConcurrentArrayQueue<Object> targetQueue = namedQueue.targetQueue();
             Object queued = switch (eventWrapStrategy) {
                 case SUBSCRIPTION_NOWRAP, BROADCAST_NOWRAP ->
@@ -2464,7 +2507,7 @@ public class EventToQueuePublisher<T> {
         boolean offered = false;
         long startNs = -1;
         long maxSpinNs = 0; // the binding's spin bound (10 ms by default), looked up on the first failed offer only
-        PoolTracker<?> tracker = trackerOf(itemToPublish);
+        PoolTracker<?> tracker = queuedTrackerOf(itemToPublish);
         // the queue's reference, taken before the offer (a consumer may poll and release at once) and kept across
         // retries; the publisher still holds its own, so releasing this one on a drop never returns the item early
         boolean queueRef = false;
@@ -2592,6 +2635,14 @@ public class EventToQueuePublisher<T> {
     public record NamedQueue(String name, OneToOneConcurrentArrayQueue<Object> targetQueue) {
     }
 
+    private void checkBindingChange() {
+        // Other threads wait on publishLock. A callback on this thread cannot invalidate
+        // the set of consumers between checking room and recording their acknowledgement points.
+        if (committing && committer != null) {
+            throw new IllegalStateException("Change positioned feed subscriptions outside publication callbacks");
+        }
+    }
+
     public void removeTargetQueueByName(String queueName) {
         if (queueName == null) {
             return;
@@ -2606,6 +2657,7 @@ public class EventToQueuePublisher<T> {
         try {
             wakeWaiters();
             synchronized (publishLock) {
+                checkBindingChange();
                 targetQueues.removeIf(q -> queueName.equals(q.name()));
                 // a queue no binding uses any more no longer holds acknowledgement back, unless it is a consumer of a
                 // positioned feed with items it was given and did not process: its point is retained, and holds those

@@ -13,7 +13,7 @@ import com.telamin.mongoose.replay.GroupRecorder;
 import com.telamin.mongoose.replay.JournalledItem;
 import com.telamin.mongoose.replay.ReplayRoute;
 import com.telamin.mongoose.service.EventToInvokeStrategy;
-import static com.telamin.mongoose.internal.QueuePayload.trackerOf;
+import static com.telamin.mongoose.internal.QueuePayload.queuedTrackerOf;
 import com.telamin.mongoose.service.pool.impl.PoolTracker;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
@@ -115,7 +115,8 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         final int batchLimit = 64;
         Object event;
         boolean marking = recorder != null && dropMarks != null;
-        while (processed < batchLimit && (!marking || markDropsThen()) && (event = inputQueue.poll()) != null) {
+        while (processed < batchLimit && (!marking || markDropsThen()) && !drainDisabled
+                && (event = inputQueue.poll()) != null) {
             // a drop marked after the check above but before this item was offered precedes it: mark it first, so the
             // Dropped entry lands exactly where the items were lost (review of 1d925ee, finding 7)
             if (marking) markDrops(inputQueue.removedCount() - 1);
@@ -129,7 +130,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
             }
             // this queue's reference to a pooled event is held until every processor has been given it (released in
             // the finally below, so a failure that escapes the retry loop cannot leak it)
-            PoolTracker<?> tracker = trackerOf(event);
+            PoolTracker<?> tracker = queuedTrackerOf(event);
             failureMarks = null;    // RECORD: the processors whose input of this item is marked Failed, so far
             try {
                 // Replay OFF pays one instanceof and one null check here (measured: DispatchPathJmh). A journalled item
@@ -442,6 +443,8 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                 if (tracker != null) {
                     try {
                         tracker.releaseReference();
+                    } catch (VirtualMachineError fatal) {
+                        throw fatal;
                     } catch (Throwable t) {
                         String why = "pooled event reference release failed: agent=" + name + ", error=" + t;
                         logger.severe(why);
@@ -712,7 +715,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
                     logger.warning("failed to deliver abandoned admin command refusal: " + refused);
                 }
             }
-            PoolTracker<?> tracker = trackerOf(event);
+            PoolTracker<?> tracker = queuedTrackerOf(event);
             if (tracker != null) {
                 try {
                     tracker.releaseReference();

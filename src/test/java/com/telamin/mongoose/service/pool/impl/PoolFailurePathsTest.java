@@ -40,23 +40,26 @@ class PoolFailurePathsTest {
             calls.incrementAndGet();
             return new Item();
         }, null, 2, 1);
-        Item shared = pool.acquire();
         Item other = pool.acquire();
-        var tracker = shared.getPoolTracker();
-        tracker.acquireReference();
         var start = new CyclicBarrier(2);
         try (var worker = Executors.newSingleThreadExecutor()) {
-            var task = worker.submit(() -> {
+            for (int round = 1; round <= 1000; round++) {
+                Item shared = pool.tryAcquire();
+                assertNotNull(shared);
+                var tracker = shared.getPoolTracker();
+                tracker.acquireReference();
+                var task = worker.submit(() -> {
+                    start.await(2, TimeUnit.SECONDS);
+                    tracker.removeFromPool();
+                    return null;
+                });
                 start.await(2, TimeUnit.SECONDS);
-                tracker.removeFromPool();
-                return null;
-            });
-            start.await(2, TimeUnit.SECONDS);
-            pool.removeFromPool(shared);
-            task.get(2, TimeUnit.SECONDS);
+                pool.removeFromPool(shared);
+                task.get(2, TimeUnit.SECONDS);
+                assertEquals(2 + round, calls.get());
+                assertEquals(1, pool.availableCount());
+            }
         }
-        assertEquals(3, calls.get());
-        assertEquals(1, pool.availableCount());
         other.release();
         assertEquals(2, pool.availableCount());
         assertThrows(IllegalStateException.class, () -> pool.removeFromPool(other));
@@ -79,6 +82,22 @@ class PoolFailurePathsTest {
         assertNotSame(original, next);
         assertNull(pool.tryAcquire());
         next.release();
+    }
+
+    @Test
+    void fatalResetRestoresCapacityBeforePropagating() {
+        var fatal = new AssertionError("reset");
+        var pool = new ObjectPoolManager<>(Item::new, item -> {
+            if (item.value != 0) throw fatal;
+        }, 1, 1);
+        Item dirty = pool.acquire();
+        dirty.value = 7;
+        assertSame(fatal, assertThrows(AssertionError.class, dirty::release));
+        Item replacement = pool.tryAcquire();
+        assertNotNull(replacement);
+        assertNotSame(dirty, replacement);
+        assertNull(pool.tryAcquire());
+        replacement.release();
     }
 
     @Test
