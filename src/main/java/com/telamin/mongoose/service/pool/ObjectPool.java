@@ -24,6 +24,15 @@ public interface ObjectPool<T extends PoolAware> {
     T acquire();
 
     /**
+     * Try once without waiting for another holder. A null result means retry
+     * later (including under contention); no reference was acquired. A supplied
+     * factory may still run. Older third-party pools must opt in explicitly.
+     */
+    default T tryAcquire() {
+        throw new UnsupportedOperationException("This pool does not support tryAcquire");
+    }
+
+    /**
      * Number of currently available instances in the free list (for tests/metrics).
      */
     int availableCount();

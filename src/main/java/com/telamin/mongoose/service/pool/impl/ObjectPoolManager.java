@@ -20,8 +20,7 @@ import java.util.function.Supplier;
  * <p>
  * This implementation uses a bounded MPMC free-list ({@link ManyToManyConcurrentArrayQueue})
  * with a fixed capacity. Instances are created on demand up to the configured capacity.
- * When the capacity is reached and no free instances are available, acquire() will spin-wait
- * briefly for a previously checked-in instance to become available.
+ * At capacity acquire() waits until an instance is available; tryAcquire() does not.
  */
 final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
 
@@ -79,7 +78,7 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
                 int current = created.get();
                 if (current < capacity) {
                     if (created.compareAndSet(current, current + 1)) {
-                        t = factory.get();
+                        t = createReserved();
                         break;
                     }
                 } else {
@@ -111,6 +110,31 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
                 }
             }
         }
+        return activate(t);
+    }
+
+    @Override
+    public T tryAcquire() {
+        int home = homePartitionForCurrentThread();
+        for (int i = 0; i < partitions; i++) {
+            T item = pollFromPartition((home + i) & mask);
+            if (item != null) return activate(item);
+        }
+        int current = created.get();
+        if (current >= capacity || !created.compareAndSet(current, current + 1)) return null;
+        return activate(createReserved());
+    }
+
+    private T createReserved() {
+        try {
+            return Objects.requireNonNull(factory.get(), "pool factory returned null");
+        } catch (Throwable failure) {
+            created.decrementAndGet();
+            throw failure;
+        }
+    }
+
+    private T activate(T t) {
         @SuppressWarnings("unchecked")
         PoolTracker<T> tracker = (PoolTracker<T>) t.getPoolTracker();
         tracker.init(this, t, resetHook);
@@ -124,7 +148,12 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
         if (reset != null) {
             try {
                 reset.accept(t);
-            } catch (Throwable ignored) {
+            } catch (Throwable failure) {
+                // The final release already consumed this reference. Never
+                // offer a partially reset instance or ask the caller to retry.
+                created.decrementAndGet();
+                reportFailure("Reset failed; retired pooled instance", failure);
+                return;
             }
         }
         int idx = partitionForObject(t);
@@ -163,6 +192,12 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
         }
         // Do not attempt to reset or return the removed instance; it is now
         // outside pool management and may be retained elsewhere (e.g., cache).
+    }
+
+    private static void reportFailure(String message, Throwable failure) {
+        if (failure instanceof Error fatal) throw fatal;
+        com.telamin.mongoose.service.error.ErrorReporting.report("ObjectPoolManager", message, failure,
+                com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
     }
 
     private int homePartitionForCurrentThread() {
