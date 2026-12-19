@@ -70,6 +70,7 @@ public final class PoolTracker<T extends PoolAware> {
         }
         // If already returned, acquiring is invalid
         if (returned.get()) {
+            if (detached) return; // a concurrent cache holder detached during this call
             throw new IllegalStateException("Cannot acquire reference: object already returned to pool");
         }
         ensureInitialised();

@@ -203,8 +203,14 @@ final class ObjectPoolManager<T extends PoolAware> implements ObjectPool<T> {
 
     private static void reportFailure(String message, Throwable failure) {
         if (failure instanceof Error fatal) throw fatal;
-        com.telamin.mongoose.service.error.ErrorReporting.report("ObjectPoolManager", message, failure,
-                com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+        try {
+            com.telamin.mongoose.service.error.ErrorReporting.report("ObjectPoolManager", message, failure,
+                    com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+        } catch (RuntimeException reportingFailure) {
+            // Retirement is final. A broken reporter must not unwind a hand-off.
+            System.getLogger(ObjectPoolManager.class.getName()).log(System.Logger.Level.ERROR,
+                    message + "; error reporter failed", reportingFailure);
+        }
     }
 
     private int homePartitionForCurrentThread() {
