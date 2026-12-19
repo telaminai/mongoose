@@ -9,6 +9,12 @@ import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
 import com.telamin.fluxtion.runtime.event.BroadcastEvent;
 import com.telamin.fluxtion.runtime.event.ReplayRecord;
 import com.telamin.mongoose.dutycycle.EventQueueToEventProcessorAgent;
+import com.telamin.mongoose.replay.EventCodec;
+import com.telamin.mongoose.replay.InMemoryEventJournal;
+import com.telamin.mongoose.service.counters.MongooseCounter;
+import com.telamin.mongoose.service.error.DefaultErrorReporter;
+import com.telamin.mongoose.service.error.ErrorEvent;
+import com.telamin.mongoose.service.error.ErrorReporting;
 import com.telamin.mongoose.service.EventSource;
 import com.telamin.mongoose.service.pool.ObjectPool;
 import com.telamin.mongoose.service.pool.PoolAware;
@@ -47,6 +53,67 @@ public class EventToQueuePublisherCacheDetachTest {
     @AfterEach
     void cleanup() {
         Pools.SHARED.remove(PooledMsg.class);
+    }
+
+    @Test
+    void brokenResetReporterDoesNotLoseMappedOutput() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, item -> {
+            if (item.payload == 7) throw new IllegalArgumentException("reset");
+        }, 2);
+        var publisher = new EventToQueuePublisher<PooledMsg>("map");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(2);
+        publisher.addTargetQueue(queue, "target");
+        var input = pool.acquire();
+        input.payload = 7;
+        var output = pool.acquire();
+        publisher.setDataMapper(item -> output);
+        var original = ErrorReporting.getReporter();
+        try {
+            ErrorReporting.setReporter(new DefaultErrorReporter() {
+                @Override public void report(ErrorEvent event) { throw new IllegalStateException("report"); }
+            });
+            publisher.publish(input);
+        } finally {
+            ErrorReporting.setReporter(original);
+        }
+        assertSame(output, queue.poll());
+        output.getPoolTracker().releaseReference();
+        assertEquals(1, pool.availableCount());
+        var first = pool.tryAcquire();
+        var second = pool.tryAcquire();
+        assertNotNull(first);
+        assertNotNull(second);
+        assertNull(pool.tryAcquire());
+        first.getPoolTracker().releaseReference();
+        second.getPoolTracker().releaseReference();
+    }
+
+    @Test
+    void failedPublicationCounterCannotConsumeCapacity() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, PooledMsg::new, null, 1);
+        var publisher = new EventToQueuePublisher<PooledMsg>("counter", new MongooseCounter() {
+            public long increment() { throw new IllegalStateException("counter"); }
+            public long incrementRelease() { return increment(); }
+            public long get() { return 0; }
+            public void setOrdered(long value) { }
+        });
+        assertThrows(IllegalStateException.class, () -> publisher.publish(pool.acquire()));
+        assertEquals(1, pool.availableCount());
+    }
+
+    @Test
+    void exceptionalJournalDiagnosticsReleaseTheCacheInput() {
+        var pool = Pools.SHARED.getOrCreate(PooledMsg.class, () -> new PooledMsg() {
+            @Override public String toString() { throw new IllegalStateException("format"); }
+        }, null, 1);
+        var publisher = new EventToQueuePublisher<PooledMsg>("cache");
+        publisher.setCacheEventLog(true);
+        publisher.journal(new InMemoryEventJournal(), new EventCodec() {
+            public byte[] encode(Object item) { throw new IllegalArgumentException("codec"); }
+            public Object decode(byte[] bytes) { throw new UnsupportedOperationException(); }
+        });
+        assertThrows(IllegalStateException.class, () -> publisher.cache(pool.acquire()));
+        assertEquals(1, pool.availableCount());
     }
 
     @Test

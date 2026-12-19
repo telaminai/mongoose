@@ -35,6 +35,7 @@ public class EventToQueuePublisherAdditionalTest {
         Object lock = lockField.get(publisher);
         var waiting = (java.util.concurrent.atomic.AtomicInteger) countField.get(publisher);
         for (Runnable bind : new Runnable[]{
+                () -> publisher.latched("first"),
                 () -> publisher.bindContainment("first", () -> false, () -> 0),
                 () -> publisher.bindAcknowledgementPoint(queue, queue::removedCount),
                 () -> publisher.bindOverloadExtras("first", null, null, null, null, null)}) {
