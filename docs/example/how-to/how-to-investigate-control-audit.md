@@ -78,7 +78,7 @@ For example, using its MCP interface (paths are on the analyser machine):
 ```
 
 Retain the deployed build's source revision. From the matching checkout, inspect the authored
-[`control-processor.xml`](https://github.com/telaminai/mongoose/blob/feature/control-plane/src/main/fluxtion/control/control-processor.xml)
+[`control-processor.xml`](https://github.com/telaminai/mongoose/blob/main/src/main/fluxtion/control/control-processor.xml)
 and generated Java, and add `src/main/java` as an analyser source root. That link locates the file; pin it to the
 **deployed revision** before treating it as provenance. The exported graph alone does not attest source or build
 identity. The XML authors the control graph; it is not the application's trading graph or a runtime capture.
