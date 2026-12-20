@@ -1786,8 +1786,12 @@ public class MongooseServer implements MongooseServerController {
                     // detached, closed or fenced (its control plane DEAD): its duty cycle no longer runs, so it would
                     // never process the removal; the group's close or cleanup closes it
                     if (!host.group().runsCoHost(name)) return true;
-                    return group.removeHostedAgents(
-                            agent -> agent.exportedService().instance() instanceof EventSource, timeoutMillis);
+                    // a source that answers during the drain stops admitting now and stays until its host closes
+                    long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+                    if (group.hostsDrainingSource() && !group.stopAdmitting(timeoutMillis)) return false;
+                    long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - System.nanoTime()));
+                    return group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
+                            && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
                 }
             });
         });

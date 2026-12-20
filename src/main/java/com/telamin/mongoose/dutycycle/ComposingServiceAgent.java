@@ -157,9 +157,45 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
+    /** Actions handed to this group's own thread (stopAdmitting at stop): run at the start of its next duty cycle. */
+    private final java.util.Queue<Runnable> onAgentThread = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /** True when a hosted service answers during the shutdown drain ({@link com.telamin.mongoose.service.DrainingEventSource}). */
+    public boolean hostsDrainingSource() {
+        return hostedAgents.stream().anyMatch(a -> a.exportedService().instance()
+                instanceof com.telamin.mongoose.service.DrainingEventSource);
+    }
+
+    /**
+     * Tell every hosted {@link com.telamin.mongoose.service.DrainingEventSource} to stop admitting new work, on this
+     * group's own thread; waits at most {@code timeoutMillis}. A failure is reported and the others are still told.
+     *
+     * @return false when the wait ran out
+     */
+    public boolean stopAdmitting(long timeoutMillis) throws InterruptedException {
+        var done = new java.util.concurrent.CountDownLatch(1);
+        onAgentThread.add(() -> {
+            try {
+                for (ServiceAgent<?> agent : hostedAgents) {
+                    if (agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource s) {
+                        try {
+                            s.stopAdmitting();
+                        } catch (RuntimeException failed) {
+                            log.warning("stopAdmitting failed for " + agent.exportedService().serviceName() + ": " + failed);
+                        }
+                    }
+                }
+            } finally {
+                done.countDown();
+            }
+        });
+        return done.await(Math.max(0, timeoutMillis), java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
     @Override
     public int doWork() throws Exception {
         try {
+            for (Runnable action; (action = onAgentThread.poll()) != null; ) action.run();
             checkForAdded();
             return super.doWork();
         } catch (Error | org.agrona.concurrent.AgentTerminationException ending) {

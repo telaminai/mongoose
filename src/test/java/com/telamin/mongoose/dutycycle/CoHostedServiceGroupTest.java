@@ -47,7 +47,7 @@ class CoHostedServiceGroupTest {
     }
 
     /** An in-memory source that records the threads running its duty cycle and can be made to fail. */
-    static final class RecordingSource extends InMemoryEventSource<Object> {
+    static class RecordingSource extends InMemoryEventSource<Object> {
         final Set<Thread> workThreads = java.util.concurrent.ConcurrentHashMap.newKeySet();
         volatile Throwable throwNext;
         volatile boolean failStart;
@@ -89,6 +89,36 @@ class CoHostedServiceGroupTest {
             // long enough that a co-hosting group closed in parallel would certainly have closed the worker by now
             try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             workerOpenAtStop = !Worker.closed;
+        }
+    }
+
+    /** A co-hosted source that answers each event it admitted, as an HTTP service writes a response. */
+    static final class AnsweringSource extends RecordingSource implements com.telamin.mongoose.service.DrainingEventSource {
+        static volatile AnsweringSource current;
+        volatile Thread stoppedAdmittingOn;
+        final java.util.concurrent.atomic.AtomicInteger answered = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger answeredAfterStopAdmitting = new java.util.concurrent.atomic.AtomicInteger();
+        final List<String> problems = new CopyOnWriteArrayList<>();
+
+        @Override public void stopAdmitting() { stoppedAdmittingOn = Thread.currentThread(); }
+
+        void answer() {
+            if (closed) problems.add("answered after the source closed");
+            answered.incrementAndGet();
+            if (stoppedAdmittingOn != null) answeredAfterStopAdmitting.incrementAndGet();
+        }
+    }
+
+    /** Answers every event through the co-hosted source, slowly enough that the stop overtakes it. */
+    public static final class Answerer extends ObjectEventHandlerNode {
+        @Override public void start() { getContext().subscribeToNamedFeed("web"); }
+
+        @Override protected boolean handleEvent(Object event) {
+            if (!(event instanceof String)) return false;
+            HANDLER_THREADS.add(Thread.currentThread());
+            try { Thread.sleep(3); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            AnsweringSource.current.answer();
+            return true;
         }
     }
 
@@ -189,6 +219,32 @@ class CoHostedServiceGroupTest {
         server.stop();
         assertEquals(Boolean.TRUE, Stopper.workerOpenAtStop, "the co-hosting group closes after every other processor group");
         assertTrue(Worker.closed, "and the worker is closed by the end of the stop");
+    }
+
+    @Test
+    void aDrainingSourceStopsAdmittingOnItsHostThreadAndAnswersEverythingQueuedBeforeItCloses() throws Exception {
+        AnsweringSource web = new AnsweringSource();
+        AnsweringSource.current = web;
+        web.setName("web");
+        MongooseServerConfig config = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .idleStrategy(new SleepingMillisIdleStrategy(1))
+                        .put("answerer", new EventProcessorConfig(new Answerer())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(web).name("web").broadcast(true)
+                        .agent("web-agent", new SleepingMillisIdleStrategy(1)).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .build();
+        MongooseServer server = MongooseServer.bootServer(config, rec -> { });
+        int requests = 200;     // more than one turn's reads (64), each 3 ms: the stop arrives mid-backlog
+        for (int i = 0; i < requests; i++) web.offer("request-" + i);
+        await(() -> web.answered.get() > 0, "the first answer");
+        server.stop();
+        assertEquals(requests, web.answered.get(), "every admitted request answered before the source closed");
+        assertTrue(web.closed, "the source closed with its host group");
+        assertEquals(List.of(), web.problems);
+        assertSame(HANDLER_THREADS.get(0), web.stoppedAdmittingOn, "told to stop admitting on its host's thread");
+        assertTrue(web.answeredAfterStopAdmitting.get() > 0,
+                "some answers were written after it stopped admitting, during the drain: " + web.answeredAfterStopAdmitting);
     }
 
     @Test
