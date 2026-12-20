@@ -199,6 +199,40 @@ class OrdinarySourceShutdownTest {
     }
 
     @Test
+    void failedRuntimePreparationCannotStrandEarlierWorker() throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var group = new ComposingServiceAgent("workers", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        var starts = new AtomicInteger();
+        var ticks = new AtomicInteger();
+        var good = new Worker() {
+            @Override public void onStart() { starts.incrementAndGet(); }
+            @Override public int doWork() { return ticks.incrementAndGet(); }
+        };
+        class Broken extends Worker implements com.telamin.fluxtion.runtime.lifecycle.Lifecycle {
+            public void init() { throw new IllegalStateException("failed preparation"); }
+            public void start() { }
+            public void stop() { }
+            public void tearDown() { }
+        }
+        try {
+            group.onStart();
+            group.startComplete();
+            group.registerServer(ServiceConfig.builder().service(good).name("good")
+                    .agent("workers", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            group.registerServer(ServiceConfig.builder().service(new Broken()).name("broken")
+                    .agent("workers", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            assertEquals("failed preparation", assertThrows(IllegalStateException.class, group::doWork).getMessage());
+            group.doWork();
+            assertEquals(1, starts.get());
+            assertEquals(1, ticks.get());
+        } finally {
+            group.onClose();
+            server.shutdown();
+        }
+    }
+
+    @Test
     void ordinaryDelegateSeesLaterSiblingBeforeStart() throws Exception {
         var first = new Dependent();
         var server = MongooseServer.bootServer(MongooseServerConfig.builder()

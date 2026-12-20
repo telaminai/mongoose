@@ -499,7 +499,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             try {
                 if (!prepared) {
                     prepare(service);
-                    if (coHostedBy == null) {
+                    // At runtime a later preparation can fail without terminating the group.
+                    // Activate each addition before attempting the next one.
+                    if (coHostedBy == null && !activated) {
                         ready.add(service);
                         continue;
                     }
