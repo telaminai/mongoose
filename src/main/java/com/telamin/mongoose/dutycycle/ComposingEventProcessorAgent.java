@@ -864,7 +864,24 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private void releasedBeforeHostClose() {
         processorsReleased.complete(null);
         var peers = peerReleases;
-        if (peers != null) peers.join(); // stop's bounded helper join returns incomplete if a peer is wedged
+        if (peers == null || peers.isDone()) return;
+        // A peer's stop callback can depend on a worker here. Do not recurse into
+        // control dispatch or run processors; progress only already-owned workers.
+        if (Thread.currentThread() != agentThread) { peers.join(); return; } // post-death cleanup must never pump on a helper
+        var workers = new java.util.ArrayList<>(java.util.Arrays.asList(coHostsRunning));
+        while (!peers.isDone()) {
+            int work = 0;
+            for (var it = workers.iterator(); it.hasNext();) {
+                var worker = it.next();
+                try {
+                    work += worker.progressDuringStop();
+                } catch (Exception failed) {
+                    it.remove();
+                    log.log(java.util.logging.Level.WARNING, "worker failed during shutdown: " + worker.roleName(), failed);
+                }
+            }
+            if (work == 0) java.util.concurrent.locks.LockSupport.parkNanos(100_000);
+        }
     }
 
     public String coHostCleanupFailure() { return coHostCleanupFailure; }
@@ -891,7 +908,6 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         return result(effect, ControlOutcome.SUCCEEDED, closeFailure);
     }
 
-    /** @return the close failure, or null */
     /** At most this long, a co-hosted draining source is run after the processors stopped, to write what it answered. */
     static final long DRAIN_FLUSH_MILLIS = 1_000;
 

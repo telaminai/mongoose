@@ -52,6 +52,9 @@ class CoHostedServiceGroupTest {
         volatile Throwable throwNext;
         volatile boolean failStart;
         volatile boolean closed;
+        final java.util.concurrent.atomic.AtomicInteger stops = new java.util.concurrent.atomic.AtomicInteger();
+
+        @Override public void stop() { stops.incrementAndGet(); }
 
         @Override public void start() {
             if (failStart) throw new IllegalStateException("injected co-hosted source start failure");
@@ -77,7 +80,12 @@ class CoHostedServiceGroupTest {
     /** A co-hosted worker service (not an event source). */
     public static final class Worker implements org.agrona.concurrent.Agent {
         static volatile boolean closed;
-        @Override public int doWork() { return 0; }
+        static volatile boolean requested;
+        static volatile boolean replied;
+        @Override public int doWork() {
+            if (requested) replied = true;
+            return 0;
+        }
         @Override public void onClose() { closed = true; }
         @Override public String roleName() { return "worker"; }
     }
@@ -89,14 +97,18 @@ class CoHostedServiceGroupTest {
             // long enough that a co-hosting group closed in parallel would certainly have closed the worker by now
             try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             workerOpenAtStop = !Worker.closed;
+            Worker.requested = true;
+            long deadline = System.nanoTime() + 1_000_000_000L;
+            while (!Worker.replied && System.nanoTime() < deadline) java.util.concurrent.locks.LockSupport.parkNanos(100_000);
         }
     }
 
     /** A co-hosted source that answers each event it admitted, as an HTTP service writes a response. */
-    static final class AnsweringSource extends RecordingSource implements com.telamin.mongoose.service.DrainingEventSource {
+    static class AnsweringSource extends RecordingSource implements com.telamin.mongoose.service.DrainingEventSource {
         static volatile AnsweringSource current;
         volatile Thread stoppedAdmittingOn;
         volatile boolean rejectFence;
+        volatile boolean neverFlush;
         volatile boolean agentStarted;
         volatile boolean processorStopped;
         volatile boolean readyToFlush;
@@ -119,7 +131,7 @@ class CoHostedServiceGroupTest {
 
         @Override public boolean drained() {
             readyToFlush = true;
-            return unwritten.get() == 0;
+            return !neverFlush && unwritten.get() == 0;
         }
 
         @Override public int doWork() throws Exception {
@@ -247,6 +259,7 @@ class CoHostedServiceGroupTest {
 
     private void assertStopOrder(boolean bothHost) {
         Worker.closed = false;
+        Worker.requested = Worker.replied = false;
         Stopper.workerOpenAtStop = null;
         var config = MongooseServerConfig.builder()
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
@@ -269,6 +282,7 @@ class CoHostedServiceGroupTest {
         server.stop();
         assertEquals(Boolean.TRUE, Stopper.workerOpenAtStop, "the co-hosting group closes after every other processor group");
         assertTrue(Worker.closed, "and the worker is closed by the end of the stop");
+        assertTrue(Worker.replied, "a peer's stop callback must be able to use a live worker");
     }
 
     @Test
@@ -289,6 +303,17 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void flushDeadlineIsNotAnUnresolvedPhysicalClose() throws Exception {
+        var web = new AnsweringSource();
+        var server = boot(web, new InMemoryEventSource<>(), "pg");
+        await(() -> web.agentStarted, "delegate ready");
+        web.neverFlush = true;
+        var result = server.shutdown();
+        assertTrue(web.closed);
+        assertTrue(result.complete(), "bounded delivery loss must not strand unrelated services");
+    }
+
+    @Test
     void admissionFailureIsIncompleteUntilOwnerFencesOnRetry() throws Exception {
         var web = new AnsweringSource();
         var server = boot(web, new InMemoryEventSource<>(), "pg");
@@ -302,6 +327,36 @@ class CoHostedServiceGroupTest {
             assertTrue(server.shutdown().complete());
         }
         assertNotNull(web.stoppedAdmittingOn);
+    }
+
+    @Test
+    void interruptedBootDoesNotLeaveAnUnfencedLateStarter() {
+        var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        var web = new AnsweringSource() {
+            @Override public void start() {
+                if (!com.telamin.mongoose.control.AgentThreads.isAgentThread()) { super.start(); return; }
+                try {
+                    Thread.sleep(5_000);
+                } catch (InterruptedException cancelled) {
+                    interrupted.set(true);
+                    throw new IllegalStateException("startup cancelled", cancelled);
+                }
+                super.start();
+            }
+        };
+        web.setName("web");
+        var config = MongooseServerConfig.builder().startupTimeoutMillis(300).shutdownTimeoutMillis(2500)
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(web).name("web").broadcast(true)
+                        .agent("sources", new SleepingMillisIdleStrategy(1)).build())
+                .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build())
+                .build();
+        assertThrows(Exception.class, () -> MongooseServer.bootServer(config, rec -> { }));
+        assertTrue(interrupted.get());
+        assertTrue(web.closed);
+        assertFalse(web.agentStarted);
+        assertNull(web.stoppedAdmittingOn);
     }
 
     @Test
@@ -410,6 +465,7 @@ class CoHostedServiceGroupTest {
         } finally {
             server.stop();
         }
+        assertEquals(1, web.stops.get(), "flow and retirement must not both stop the same feed");
     }
 
     @Test

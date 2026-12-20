@@ -911,6 +911,8 @@ public class MongooseServer implements MongooseServerController {
                 long removalId = serviceRemovalIds.incrementAndGet();
                 ServiceRetirement owner = serviceRetirements.computeIfAbsent(removed.instance(),
                         instance -> new ServiceRetirement(removed));
+                if (expected != null && removed.instance() instanceof com.telamin.mongoose.service.LifeCycleEventSource
+                        && flowManager.knowsEventSource(removed.instance())) owner.detachedFeed = true;
                 retirement = new RemovedService(removalId, removed, owner);
                 owner.aliases.add(retirement);
                 removedServices.put(removalId, retirement);
@@ -1042,6 +1044,7 @@ public class MongooseServer implements MongooseServerController {
         private final Set<RemovedService> aliases = new java.util.LinkedHashSet<>();
         private boolean stopped;
         private Throwable stopFailure;
+        private volatile boolean detachedFeed;
 
         private ServiceRetirement(Service<?> service) { this.service = service; }
 
@@ -1092,7 +1095,9 @@ public class MongooseServer implements MongooseServerController {
                 return;
             }
             try {
-                service.stop();
+                // The flow manager owns the final stop and teardown for live registered feeds,
+                // including those withdrawn from injection after an agent failure.
+                if (!detachedFeed) service.stop();
                 stopped = true;
             } catch (Throwable failure) {
                 stopFailure = failure;
@@ -1820,7 +1825,18 @@ public class MongooseServer implements MongooseServerController {
                     // never process the removal; the group's close or cleanup closes it
                     if (!host.group().runsCoHost(name)) {
                         var attachment = attachedCoHosts.get(name);
-                        if (attachment != null && !attachment.reply().isDone()) return false;
+                        if (attachment != null && !attachment.reply().isDone()) {
+                            // Unclaimed requests can never start after a successful cancellation.
+                            if (attachment.cancel("server stopping before co-host activation")) return true;
+                            group.cancelPendingStart();
+                            try {
+                                attachment.reply().get(Math.max(0, timeoutMillis / 2),
+                                        java.util.concurrent.TimeUnit.MILLISECONDS);
+                            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException pending) {
+                                return false; // still owned: retry shutdown, never declare it quiescent
+                            }
+                            timeoutMillis /= 2;
+                        }
                         if (!host.group().runsCoHost(name)) return true;
                     }
                     // a source that answers during the drain stops admitting now and stays until its host closes

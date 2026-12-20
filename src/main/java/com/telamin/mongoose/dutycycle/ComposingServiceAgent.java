@@ -119,6 +119,17 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     /** The thread that ran onStart: only it carries this group's agent mark. */
     private volatile Thread agentThread;
+    private final Object startupFence = new Object();
+    private boolean starting;
+    private boolean startCancelled;
+
+    /** The stop helper never runs lifecycle code on a source that is still starting. */
+    public void cancelPendingStart() {
+        synchronized (startupFence) {
+            startCancelled = true;
+            if (starting) agentThread.interrupt();
+        }
+    }
 
     @Override
     public void onStart() {
@@ -134,9 +145,18 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
         log.info("onStart toStartList size:" + toStartList.size());
         try {
+            synchronized (startupFence) {
+                if (startCancelled) throw new IllegalStateException("cancelled before start: " + roleName());
+                starting = true;
+            }
             checkForAdded();
             super.onStart();
+            synchronized (startupFence) {
+                if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
+                starting = false;
+            }
         } catch (RuntimeException | Error failed) {
+            synchronized (startupFence) { starting = false; }
             terminated();      // a failed onStart ends the loop before any work
             throw failed;
         }
@@ -306,7 +326,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                         if (super.doWork() == 0) Thread.onSpinWait();
                     }
                 } catch (Exception e) {
-                    closeFailure = new IllegalStateException("flush failed: " + roleName(), e);
+                    log.log(java.util.logging.Level.WARNING, "unwritten replies at close: " + roleName(), e);
                 }
             }
         } finally {
@@ -327,6 +347,10 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     public RuntimeException closeFailure() { return closeFailure; }
+
+    int progressDuringStop() throws Exception {
+        return super.doWork();
+    }
 
     private void checkForAdded() {
         if (!toStartList.isEmpty()) {
