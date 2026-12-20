@@ -11,6 +11,7 @@ import com.telamin.fluxtion.runtime.service.ServiceRegistryNode;
 import com.telamin.mongoose.MongooseServer;
 import com.telamin.mongoose.dispatch.EventFlowManager;
 import com.telamin.mongoose.internal.ServiceInjector;
+import com.telamin.mongoose.service.DrainingEventSource;
 import com.telamin.mongoose.service.scheduler.DeadWheelScheduler;
 import com.telamin.mongoose.service.scheduler.SchedulerService;
 import lombok.extern.java.Log;
@@ -89,7 +90,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return hostedAgents.stream().map(a -> a.exportedService().serviceName()).toList();
     }
 
+    public java.util.List<Service<?>> hostedServices() {
+        return hostedAgents.stream().<Service<?>>map(ServiceAgent::exportedService).toList();
+    }
+
     public <T> void registerServer(ServiceAgent<T> server) {
+        if (coHostedBy != null || server.exportedService().instance() instanceof DrainingEventSource) {
+            server = new ServiceAgent<>(server.agentGroup(), server.idleStrategy(), server.exportedService(), delegate(server));
+        }
         hostedAgents.add(server);
         offerBounded(toStartList, server, "service start");
         offerBounded(toCallStartupCompleteList, server, "service start-complete");
@@ -135,6 +143,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     private volatile Runnable onTerminated;
+    private volatile boolean endedAbnormally;
 
     /**
      * Run once when this group's loop ends abnormally (an Error or an agent termination escapes doWork or onStart):
@@ -147,6 +156,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     /** Mark this group ended: its services read down at once. Idempotent. */
     public void terminated() {
+        endedAbnormally = true;
         Runnable action = onTerminated;
         onTerminated = null;
         if (action == null) return;
@@ -159,6 +169,35 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     /** Actions handed to this group's own thread (stopAdmitting at stop): run at the start of its next duty cycle. */
     private final java.util.Queue<Runnable> onAgentThread = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    // Owner-thread only. A registered delegate is not ready for lifecycle messages
+    // until Agrona has actually called its onStart, potentially several turns later.
+    private final java.util.List<DrainingEventSource> startedDrains = new java.util.ArrayList<>();
+    private final java.util.Set<DrainingEventSource> fenced = java.util.Collections.newSetFromMap(
+            new java.util.IdentityHashMap<>());
+    private boolean stopping;
+    private volatile RuntimeException closeFailure;
+
+    private org.agrona.concurrent.Agent delegate(ServiceAgent<?> service) {
+        var agent = service.delegate();
+        return new org.agrona.concurrent.Agent() {
+            public String roleName() { return agent.roleName(); }
+            public void onStart() {
+                agent.onStart();
+                if (service.exportedService().instance() instanceof DrainingEventSource source) startedDrains.add(source);
+            }
+            public int doWork() throws Exception { return agent.doWork(); }
+            public void onClose() {
+                try {
+                    agent.onClose();
+                } catch (RuntimeException failed) {
+                    // Agrona removes the delegate before calling onClose. Remember failures
+                    // on the removal turn, not just those from the eventual group close.
+                    closeFailure = failed;
+                    throw failed;
+                }
+            }
+        };
+    }
 
     /** True when a hosted service answers during the shutdown drain ({@link com.telamin.mongoose.service.DrainingEventSource}). */
     public boolean hostsDrainingSource() {
@@ -174,17 +213,21 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      */
     public boolean stopAdmitting(long timeoutMillis, java.util.function.BooleanSupplier stillRun) throws InterruptedException {
         var done = new java.util.concurrent.CountDownLatch(1);
+        var success = new AtomicBoolean();
         onAgentThread.add(() -> {
             try {
-                for (ServiceAgent<?> agent : hostedAgents) {
-                    if (agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource s) {
+                stopping = true;
+                for (var s : startedDrains) {
+                    if (!fenced.contains(s)) {
                         try {
                             s.stopAdmitting();
+                            fenced.add(s);
                         } catch (RuntimeException failed) {
-                            log.warning("stopAdmitting failed for " + agent.exportedService().serviceName() + ": " + failed);
+                            log.warning("stopAdmitting failed for " + roleName() + ": " + failed);
                         }
                     }
                 }
+                success.set(fenced.containsAll(startedDrains));
             } finally {
                 done.countDown();
             }
@@ -194,15 +237,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             if (!stillRun.getAsBoolean()) return true;      // nothing runs it any more: its close or cleanup closes it
             if (System.nanoTime() - end >= 0) return false;
         }
-        return true;
+        return success.get();
     }
 
     /** On this group's thread: true when every hosted {@link com.telamin.mongoose.service.DrainingEventSource} reports drained. */
     public boolean drainingSourcesDrained() {
-        for (ServiceAgent<?> agent : hostedAgents) {
-            if (agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource s
-                    && !s.drained()) return false;
-        }
+        for (var source : fenced) if (!source.drained()) return false;
         return true;
     }
 
@@ -210,7 +250,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     public int doWork() throws Exception {
         try {
             for (Runnable action; (action = onAgentThread.poll()) != null; ) action.run();
-            checkForAdded();
+            if (!stopping) checkForAdded();
             return super.doWork();
         } catch (Error | org.agrona.concurrent.AgentTerminationException ending) {
             terminated();      // Agrona ends this loop for these: the thread will not do more work
@@ -257,12 +297,36 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     public void onClose() {
         log.info("onClose");
         try {
-            super.onClose();
+            if (Thread.currentThread() == agentThread && !fenced.isEmpty() && !endedAbnormally) {
+                long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                        ComposingEventProcessorAgent.DRAIN_FLUSH_MILLIS);
+                try {
+                    while (!drainingSourcesDrained()) {
+                        if (System.nanoTime() - end >= 0) throw new IllegalStateException("flush timed out: " + roleName());
+                        if (super.doWork() == 0) Thread.onSpinWait();
+                    }
+                } catch (Exception e) {
+                    closeFailure = new IllegalStateException("flush failed: " + roleName(), e);
+                }
+            }
         } finally {
+            // These delegates acquired service resources but never transferred to Agrona.
+            for (ServiceAgent<?> pending; (pending = toAddList.poll()) != null; ) {
+                try { pending.delegate().onClose(); }
+                catch (RuntimeException e) { closeFailure = e; }
+            }
+            try {
+                super.onClose();
+            } catch (RuntimeException e) {
+                closeFailure = e;
+            }
             // a group that never started is closed on the closing thread, which may be another agent: keep its mark
             if (coHostedBy == null && Thread.currentThread() == agentThread) com.telamin.mongoose.control.AgentThreads.exit();
         }
+        if (closeFailure != null) throw closeFailure;
     }
+
+    public RuntimeException closeFailure() { return closeFailure; }
 
     private void checkForAdded() {
         if (!toStartList.isEmpty()) {

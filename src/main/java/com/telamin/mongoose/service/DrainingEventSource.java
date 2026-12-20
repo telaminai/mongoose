@@ -14,8 +14,9 @@ package com.telamin.mongoose.service;
  * </ul>
  * Close what it owns (channels, the I/O loop) in the agent's {@code onClose}.
  * <p>
- * As for any agent-hosted source, {@code stop()} and {@code tearDown()} may still be called from the server's stop
- * thread once it has stopped admitting: they must not close or touch what the owning thread still uses.
+ * During ordered shutdown the server calls the source's {@code stop()} and {@code tearDown()} after agent closure.
+ * Resolve any read-but-unpublished input inside {@code stopAdmitting()}; only queued events enter the processor drain.
+ * A failed admission fence leaves shutdown incomplete and may be retried.
  */
 public interface DrainingEventSource {
 

@@ -848,7 +848,29 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         return result(effect, ControlOutcome.SUCCEEDED, null);
     }
 
+    // CoHostRules emits normal closes only after this group's processor releases. Other
+    // hosting groups may still use this service in their release callbacks.
+    private final java.util.concurrent.CompletableFuture<Void> processorsReleased = new java.util.concurrent.CompletableFuture<>();
+    private volatile java.util.concurrent.CompletableFuture<Void> peerReleases;
+    private volatile String coHostCleanupFailure;
+
+    public static void coordinateHostClose(List<ComposingEventProcessorAgent> hosts) {
+        if (hosts.size() < 2) return;
+        var all = java.util.concurrent.CompletableFuture.allOf(hosts.stream()
+                .map(h -> h.processorsReleased).toArray(java.util.concurrent.CompletableFuture[]::new));
+        hosts.forEach(h -> h.peerReleases = all);
+    }
+
+    private void releasedBeforeHostClose() {
+        processorsReleased.complete(null);
+        var peers = peerReleases;
+        if (peers != null) peers.join(); // stop's bounded helper join returns incomplete if a peer is wedged
+    }
+
+    public String coHostCleanupFailure() { return coHostCleanupFailure; }
+
     private EffectResult closeCoHost(ControlEffect.CloseCoHost effect) {
+        if (effect.started() && effect.failure() == null) releasedBeforeHostClose();
         ComposingServiceAgent group = coHostsByName.remove(effect.name());
         coHostsFenced.remove(effect.name());
         refreshCoHostsRunning();
@@ -874,7 +896,6 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     static final long DRAIN_FLUSH_MILLIS = 1_000;
 
     private String closeCoHostGroup(ComposingServiceAgent group, String abnormal) {
-        if (abnormal == null && group.hostsDrainingSource()) flushDrainingSources(group);
         try {
             group.onClose();
             return null;
@@ -883,31 +904,13 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         } catch (Throwable closeFailure) {
             log.log(java.util.logging.Level.WARNING, "co-hosted service group '" + group.roleName() + "' failed to close",
                     closeFailure);
+            coHostCleanupFailure = group.roleName() + ": " + closeFailure;
             return String.valueOf(closeFailure);
         } finally {
             if (abnormal != null) group.terminated();     // its services' up gauges drop at once
         }
     }
 
-    /** On the agent thread, its processors stopped: run the group's duty cycle until its draining sources report drained. */
-    private void flushDrainingSources(ComposingServiceAgent group) {
-        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(DRAIN_FLUSH_MILLIS);
-        try {
-            while (!group.drainingSourcesDrained()) {
-                if (System.nanoTime() - end >= 0) {
-                    log.warning("co-hosted service group '" + group.roleName() + "' not drained after "
-                            + DRAIN_FLUSH_MILLIS + "ms: closing it");
-                    return;
-                }
-                if (group.doWork() == 0) Thread.onSpinWait();
-            }
-        } catch (VirtualMachineError fatal) {
-            throw fatal;
-        } catch (Throwable failed) {
-            log.log(java.util.logging.Level.WARNING, "co-hosted service group '" + group.roleName()
-                    + "' failed while draining: closing it", failed);
-        }
-    }
 
     /**
      * What a dead or wedged control processor could not close: each remaining co-hosted group is closed here, once, and
@@ -962,6 +965,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             control.close();       // every started processor stopped, then every co-hosted group closed (CoHostRules)
         } finally {
             stopAndTearDownProcessors();   // only what a dead or wedged control processor could not release
+            releasedBeforeHostClose();
             closeRemainingCoHosts("processor group " + roleName() + " closed without its control processor");
             if (Thread.currentThread() == control.agentThread()) com.telamin.mongoose.control.AgentThreads.exit();
             agentThread = null;
@@ -995,6 +999,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 ? com.telamin.mongoose.control.event.FailureKind.FAILED_DEAD
                 : com.telamin.mongoose.control.event.FailureKind.FAILED_SHUTDOWN, "group died");
         stopAndTearDownProcessors();
+        releasedBeforeHostClose();
         closeRemainingCoHosts("processor group " + roleName() + " died");
         // the dead group's processors are released: so are their names
         registrationsByGeneration.entrySet().removeIf(entry -> {

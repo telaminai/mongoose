@@ -96,6 +96,14 @@ class CoHostedServiceGroupTest {
     static final class AnsweringSource extends RecordingSource implements com.telamin.mongoose.service.DrainingEventSource {
         static volatile AnsweringSource current;
         volatile Thread stoppedAdmittingOn;
+        volatile boolean rejectFence;
+        volatile boolean agentStarted;
+        volatile boolean processorStopped;
+        volatile boolean readyToFlush;
+        @Override public void onStart() { agentStarted = true; }
+        @Override public void tearDown() {
+            if (!closed) problems.add("tearDown before agent close");
+        }
         final java.util.concurrent.atomic.AtomicInteger answered = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger answeredAfterStopAdmitting = new java.util.concurrent.atomic.AtomicInteger();
         final List<String> problems = new CopyOnWriteArrayList<>();
@@ -103,11 +111,19 @@ class CoHostedServiceGroupTest {
         final java.util.concurrent.atomic.AtomicInteger unwritten = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger written = new java.util.concurrent.atomic.AtomicInteger();
 
-        @Override public void stopAdmitting() { stoppedAdmittingOn = Thread.currentThread(); }
+        @Override public void stopAdmitting() {
+            if (!agentStarted) problems.add("stop before agent start");
+            if (rejectFence) throw new IllegalStateException("fence refused");
+            stoppedAdmittingOn = Thread.currentThread();
+        }
 
-        @Override public boolean drained() { return unwritten.get() == 0; }
+        @Override public boolean drained() {
+            readyToFlush = true;
+            return unwritten.get() == 0;
+        }
 
         @Override public int doWork() throws Exception {
+            if (processorStopped && !readyToFlush) return 0;
             int n = unwritten.getAndSet(0);
             if (n > 0 && closed) problems.add("wrote after the source closed");
             written.addAndGet(n);
@@ -127,7 +143,10 @@ class CoHostedServiceGroupTest {
         @Override public void start() { getContext().subscribeToNamedFeed("web"); }
 
         /** A last message as the processor stops (a goodbye, a final status): only a flush after the stop writes it. */
-        @Override public void stop() { AnsweringSource.current.answer(); }
+        @Override public void stop() {
+            AnsweringSource.current.processorStopped = true;
+            AnsweringSource.current.answer();
+        }
 
         @Override protected boolean handleEvent(Object event) {
             if (!(event instanceof String)) return false;
@@ -218,9 +237,18 @@ class CoHostedServiceGroupTest {
 
     @Test
     void aCoHostedServiceIsStillOpenWhenAProcessorInAnotherGroupStops() throws Exception {
+        assertStopOrder(false);
+    }
+
+    @Test
+    void hostingGroupsKeepEachOthersWorkersAliveUntilAllProcessorsStop() {
+        assertStopOrder(true);
+    }
+
+    private void assertStopOrder(boolean bothHost) {
         Worker.closed = false;
         Stopper.workerOpenAtStop = null;
-        MongooseServerConfig config = MongooseServerConfig.builder()
+        var config = MongooseServerConfig.builder()
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
                         .idleStrategy(new SleepingMillisIdleStrategy(1))
                         .put("recorder", new EventProcessorConfig(new Recorder())).build())
@@ -229,12 +257,71 @@ class CoHostedServiceGroupTest {
                         .put("stopper", new EventProcessorConfig(new Stopper())).build())
                 .addService(com.telamin.mongoose.config.ServiceConfig.builder().service(new Worker())
                         .name("worker").agent("worker-agent", new SleepingMillisIdleStrategy(1)).build())
-                .addThread(ThreadConfig.builder().agentName("worker-agent").coHostProcessorGroup("pg").build())
-                .build();
-        MongooseServer server = MongooseServer.bootServer(config, rec -> { });
+                .addThread(ThreadConfig.builder().agentName("worker-agent").coHostProcessorGroup("pg").build());
+        if (bothHost) {
+            var web = new RecordingSource();
+            web.setName("web");
+            config.addEventFeed(EventFeedConfig.builder().instance(web).name("web").broadcast(true)
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build())
+                    .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg2").build());
+        }
+        MongooseServer server = MongooseServer.bootServer(config.build(), rec -> { });
         server.stop();
         assertEquals(Boolean.TRUE, Stopper.workerOpenAtStop, "the co-hosting group closes after every other processor group");
         assertTrue(Worker.closed, "and the worker is closed by the end of the stop");
+    }
+
+    @Test
+    void failedDelegateCloseCannotReportComplete() throws Exception {
+        var source = new RecordingSource() {
+            @Override public void onClose() {
+                super.onClose();
+                throw new IllegalStateException("unresolved resource");
+            }
+        };
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        await(() -> !source.workThreads.isEmpty(), "delegate ready");
+        var result = server.shutdown();
+        assertTrue(source.closed);
+        assertFalse(result.complete());
+        assertTrue(result.groupsRunning().contains("pg"));
+        assertFalse(server.shutdown().complete(), "a joined thread is not evidence of cleanup");
+    }
+
+    @Test
+    void admissionFailureIsIncompleteUntilOwnerFencesOnRetry() throws Exception {
+        var web = new AnsweringSource();
+        var server = boot(web, new InMemoryEventSource<>(), "pg");
+        try {
+            await(() -> web.agentStarted, "delegate ready");
+            web.rejectFence = true;
+            assertFalse(server.shutdown().complete());
+            assertFalse(web.closed);
+        } finally {
+            web.rejectFence = false;
+            assertTrue(server.shutdown().complete());
+        }
+        assertNotNull(web.stoppedAdmittingOn);
+    }
+
+    @Test
+    void aFailedSiblingStartClosesThePendingDelegate() {
+        var first = new RecordingSource();
+        first.setName("first");
+        var failed = new RecordingSource();
+        failed.setName("second");
+        failed.failStart = true;
+        var config = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(first).name("first").broadcast(true)
+                        .agent("sources", new SleepingMillisIdleStrategy(1)).build())
+                .addEventFeed(EventFeedConfig.builder().instance(failed).name("second").broadcast(true)
+                        .agent("sources", new SleepingMillisIdleStrategy(1)).build())
+                .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build())
+                .build();
+        assertThrows(Exception.class, () -> MongooseServer.bootServer(config, rec -> { }));
+        assertTrue(first.closed);
     }
 
     @Test
@@ -303,10 +390,18 @@ class CoHostedServiceGroupTest {
         InMemoryEventSource<Object> other = new InMemoryEventSource<>();
         MongooseServer server = boot(web, other, "pg");
         try {
+            var view = server.servicesRegistered().stream().map(s -> s.instance())
+                    .filter(com.telamin.mongoose.service.introspection.MongooseIntrospectionService.class::isInstance)
+                    .map(com.telamin.mongoose.service.introspection.MongooseIntrospectionService.class::cast)
+                    .findFirst().orElseThrow();
+            assertTrue(view.agentGroups().containsKey("web-agent"));
             web.offer("before");
             await(() -> EVENTS.contains("before"), "co-hosted event handled");
             web.throwNext = new AgentTerminationException("co-hosted source ends");
             await(() -> web.closed, "the control processor detached and closed it");
+            await(() -> server.servicesRegistered().stream().noneMatch(s -> s.instance() == web),
+                    "detached service must not be injected into new processors");
+            assertFalse(view.agentGroups().containsKey("web-agent"));
             web.offer("after-termination");
             other.offer("other-after-termination");
             await(() -> EVENTS.contains("other-after-termination"), "the processor group still handles other feeds");

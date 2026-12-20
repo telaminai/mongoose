@@ -75,6 +75,12 @@ public final class DefaultMongooseIntrospection implements MongooseIntrospection
                     t != null && t.isDaemon(),
                     t != null ? t.getPriority() : 0,
                     processors));
+            for (String worker : runner.group().coHostedGroupNames()) {
+                out.putIfAbsent(worker, new AgentGroupSnapshot(worker, "worker",
+                        is != null ? is.getClass().getName() : null,
+                        t != null ? t.getName() : null, t != null ? t.getState().name() : null,
+                        t != null && t.isDaemon(), t != null ? t.getPriority() : 0, List.of()));
+            }
         });
         serviceAgents.forEach((group, runner) -> {
             // First-writer wins: a processor group of the same name takes

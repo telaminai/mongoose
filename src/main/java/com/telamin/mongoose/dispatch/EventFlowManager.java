@@ -191,6 +191,17 @@ public class EventFlowManager {
      * threads hosting feeds have closed, so an agent-hosted source is not stopped under its own running duty cycle.
      */
     public void stop() {
+        stopBeforeDrain();
+        finishDrainingSources();
+    }
+
+    private volatile boolean deferredStops;
+    private final AtomicBoolean finishingDrains = new AtomicBoolean();
+
+    public boolean hasDeferredStops() { return deferredStops; }
+
+    /** Stop ordinary sources; an answering source still owns live resources until its agent closes. */
+    public void stopBeforeDrain() {
         // first, and on every call: a publish waiting for room in a BLOCK_WITH_DEADLINE queue is refused rather than
         // left parked, so a source's stop that joins its publishing thread returns (#79)
         cancelBlockedPublishes();
@@ -198,17 +209,43 @@ public class EventFlowManager {
             return;
         }
         forEachLifeCycleEventSource(source -> {
-            try {
-                source.stop();
-            } catch (Throwable t) {
-                LOG.log(Level.WARNING, "event source " + source + " failed to stop", t);
+            if (source instanceof com.telamin.mongoose.service.DrainingEventSource) {
+                deferredStops = true;
+                return;
             }
-            try {
-                source.tearDown();
-            } catch (Throwable t) {
-                LOG.log(Level.WARNING, "event source " + source + " failed to tear down", t);
+            stopSource(source);
+        });
+    }
+
+    /** Only after all owners have joined. One final acknowledgement, after the lifecycle callbacks. */
+    public void finishDrainingSources() {
+        if (!deferredStops || !finishingDrains.compareAndSet(false, true)) return;
+        forEachLifeCycleEventSource(source -> {
+            if (source instanceof com.telamin.mongoose.service.DrainingEventSource) stopSource(source);
+        });
+        eventSourceToQueueMap.forEach((key, p) -> {
+            if (p.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource) {
+                try {
+                    p.queuePublisher().pollAcknowledgementsAfterStop();
+                } catch (Throwable t) {
+                    LOG.log(Level.WARNING, "feed " + key.sourceName() + ": final commit after stop failed", t);
+                }
             }
         });
+        deferredStops = false;
+    }
+
+    private void stopSource(LifeCycleEventSource source) {
+        try {
+            source.stop();
+        } catch (Throwable t) {
+            LOG.log(Level.WARNING, "event source " + source + " failed to stop", t);
+        }
+        try {
+            source.tearDown();
+        } catch (Throwable t) {
+            LOG.log(Level.WARNING, "event source " + source + " failed to tear down", t);
+        }
     }
 
     /**
@@ -335,6 +372,7 @@ public class EventFlowManager {
      */
     public void commitProcessedAfterStop() {
         eventSourceToQueueMap.forEach((key, p) -> {
+            if (deferredStops && p.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource) return;
             try {
                 p.queuePublisher().pollAcknowledgementsAfterStop();
             } catch (Throwable t) {
