@@ -866,31 +866,52 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     // hosting groups may still use this service in their release callbacks.
     private final java.util.concurrent.CompletableFuture<Void> processorsReleased = new java.util.concurrent.CompletableFuture<>();
     private volatile java.util.concurrent.CompletableFuture<Void> peerReleases;
+    private volatile long peerDeadline;
+    private volatile boolean peerWaitFailed;
+    public boolean peerWaitFailed() { return peerWaitFailed; }
     private volatile String coHostCleanupFailure;
 
-    public static void coordinateHostClose(List<ComposingEventProcessorAgent> hosts) {
+    public static void coordinateHostClose(List<ComposingEventProcessorAgent> hosts, long deadline) {
         if (hosts.size() < 2) return;
         var all = java.util.concurrent.CompletableFuture.allOf(hosts.stream()
                 .map(h -> h.processorsReleased).toArray(java.util.concurrent.CompletableFuture[]::new));
-        hosts.forEach(h -> h.peerReleases = all);
+        long now = System.nanoTime();
+        // Leave time for physical close and the helper join. Retries must not extend a running wait.
+        long reserve = Math.min(50_000_000L, Math.max(0, deadline - now) / 4);
+        hosts.forEach(h -> {
+            if (h.peerReleases == null) {
+                h.peerDeadline = deadline - reserve;
+                h.peerReleases = all;
+            }
+        });
     }
 
     private void releasedBeforeHostClose() {
         processorsReleased.complete(null);
         var peers = peerReleases;
-        if (peers == null || peers.isDone()) return;
+        if (peers == null || peers.isDone() || peerWaitFailed) return;
         // A peer's stop callback can depend on a worker here. Do not recurse into
         // control dispatch or run processors; progress only already-owned workers.
-        if (Thread.currentThread() != agentThread) { peers.join(); return; } // post-death cleanup must never pump on a helper
-        var workers = new java.util.ArrayList<>(java.util.Arrays.asList(coHostsRunning));
+        // A post-death helper may wait, but must not drive another thread's agents.
+        var workers = new java.util.ArrayList<ComposingServiceAgent>();
+        var reportedWorkerFailure = new java.util.HashSet<ComposingServiceAgent>();
+        if (Thread.currentThread() == agentThread) workers.addAll(java.util.Arrays.asList(coHostsRunning));
         while (!peers.isDone()) {
+            if (System.nanoTime() - peerDeadline >= 0 || Thread.currentThread().isInterrupted()) {
+                peerWaitFailed = true;
+                log.warning("closing before peer releases completed: " + roleName());
+                return;
+            }
             int work = 0;
             for (var it = workers.iterator(); it.hasNext();) {
                 var worker = it.next();
                 try {
                     work += worker.progressDuringStop();
-                } catch (Exception failed) {
-                    it.remove();
+                } catch (VirtualMachineError fatal) {
+                    throw fatal;
+                } catch (Throwable failed) {
+                    if (failed instanceof Error || failed instanceof org.agrona.concurrent.AgentTerminationException) it.remove();
+                    else if (!reportedWorkerFailure.add(worker)) continue;
                     log.log(java.util.logging.Level.WARNING, "worker failed during shutdown: " + worker.roleName(), failed);
                 }
             }

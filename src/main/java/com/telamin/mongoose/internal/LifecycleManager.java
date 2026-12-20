@@ -438,7 +438,7 @@ public final class LifecycleManager {
             com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.coordinateHostClose(
                     hostGroups.values().stream().map(GroupRunner::getGroup)
                             .filter(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::isInstance)
-                            .map(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::cast).toList());
+                            .map(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::cast).toList(), deadline);
             running = closeAll("event processor agent", "processor:", hostGroups, deadline);
         } else if (!hostGroups.isEmpty()) {
             running.addAll(hostGroups.keySet());     // never closed while another group may still use their co-hosts
@@ -606,8 +606,6 @@ public final class LifecycleManager {
             // Agrona's retry messages go to the log, not stderr (review of PR 2, finding 8)
             group.getGroupRunner().close(AgentRunner.RETRY_CLOSE_TIMEOUT_MS,
                     t -> log.warning("composing " + kind + " " + name + " still closing, retrying: thread " + t.getName()));
-            if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent services
-                    && services.closeFailure() != null) throw services.closeFailure();
         } catch (Throwable t) {
             log.log(java.util.logging.Level.WARNING, "composing " + kind + " " + name + " failed to close", t);
             throw t;
@@ -629,9 +627,6 @@ public final class LifecycleManager {
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("interrupted awaiting physical capture cleanup: " + name, interrupted);
-            }
-            if (processors.coHostCleanupFailure() != null) {
-                throw new IllegalStateException("Unresolved co-host cleanup: " + processors.coHostCleanupFailure());
             }
             if (!processors.quarantinedProcessors().isEmpty()) {
                 throw new IllegalStateException("group " + name + " has quarantined processors with unresolved lifecycle cleanup: "

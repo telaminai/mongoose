@@ -349,7 +349,38 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
-    void failedDelegateCloseCannotReportComplete() throws Exception {
+    void aWedgedPeerCannotKeepAnOtherwiseStoppedOwnerSpinning() {
+        var release = new java.util.concurrent.atomic.AtomicBoolean();
+        var stuck = new ObjectEventHandlerNode() {
+            @Override public void stop() {
+                while (!release.get()) {
+                    Thread.interrupted();
+                    java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+                }
+            }
+        };
+        var config = MongooseServerConfig.builder().shutdownTimeoutMillis(800);
+        for (String name : List.of("free", "stuck")) {
+            config.addProcessorGroup(EventProcessorGroupConfig.builder().agentName(name)
+                    .put(name + "-p", new EventProcessorConfig(name.equals("free") ? new Recorder() : stuck)).build())
+                    .addService(com.telamin.mongoose.config.ServiceConfig.builder().service(new Worker())
+                            .name(name + "-service").agent(name + "-worker", new SleepingMillisIdleStrategy(1)).build())
+                    .addThread(ThreadConfig.builder().agentName(name + "-worker").coHostProcessorGroup(name).build());
+        }
+        var server = MongooseServer.bootServer(config.build(), rec -> { });
+        try {
+            var stop = server.shutdown();
+            assertFalse(stop.complete());
+            assertEquals(List.of("stuck"), stop.groupsRunning());
+            assertTrue(stop.warnings().contains("free: peer release not confirmed"));
+        } finally {
+            release.set(true);
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
+    void joinedDelegateFailureIsVisibleButDoesNotStrandOtherServices() throws Exception {
         var source = new RecordingSource() {
             @Override public void onClose() {
                 super.onClose();
@@ -360,9 +391,36 @@ class CoHostedServiceGroupTest {
         await(() -> !source.workThreads.isEmpty(), "delegate ready");
         var result = server.shutdown();
         assertTrue(source.closed);
-        assertFalse(result.complete());
-        assertTrue(result.groupsRunning().contains("pg"));
-        assertFalse(server.shutdown().complete(), "a joined thread is not evidence of cleanup");
+        assertTrue(result.complete());
+        assertEquals(List.of("web-agent: agent close failed"), result.warnings());
+        assertEquals(result, server.shutdown());
+    }
+
+    @Test
+    void ordinaryAgentCloseFailureDoesNotPreventRegisteredServiceStop() throws Exception {
+        var other = new RecordingSource() {
+            @Override public void onClose() {
+                super.onClose();
+                throw new IllegalStateException("close failed");
+            }
+        };
+        var server = boot(new RecordingSource(), other, "pg");
+        var stopped = new java.util.concurrent.atomic.AtomicInteger();
+        var service = new com.telamin.fluxtion.runtime.lifecycle.Lifecycle() {
+            public void init() {}
+            public void start() {}
+            public void stop() { stopped.incrementAndGet(); }
+            public void tearDown() {}
+        };
+        server.registerService(new com.telamin.fluxtion.runtime.service.Service<>(service,
+                com.telamin.fluxtion.runtime.lifecycle.Lifecycle.class, "witness"));
+        await(() -> !other.workThreads.isEmpty(), "ordinary agent ready");
+        var result = server.shutdown();
+        assertTrue(other.closed);
+        assertTrue(result.complete());
+        assertEquals(List.of("other-agent: agent close failed"), result.warnings());
+        assertEquals(result, server.shutdown());
+        assertEquals(1, stopped.get());
     }
 
     @Test
@@ -374,6 +432,7 @@ class CoHostedServiceGroupTest {
         var result = server.shutdown();
         assertTrue(web.closed);
         assertTrue(result.complete(), "bounded delivery loss must not strand unrelated services");
+        assertEquals(List.of("web-agent: replies not confirmed flushed"), result.warnings());
     }
 
     @Test
@@ -423,13 +482,19 @@ class CoHostedServiceGroupTest {
     @Test
     void interruptedBootDoesNotLeaveAnUnfencedLateStarter() {
         var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        var interruptedAtClose = new java.util.concurrent.atomic.AtomicBoolean();
         var web = new AnsweringSource() {
+            @Override public void onClose() {
+                interruptedAtClose.set(Thread.currentThread().isInterrupted());
+                super.onClose();
+            }
             @Override public void start() {
                 if (!com.telamin.mongoose.control.AgentThreads.isAgentThread()) { super.start(); return; }
                 try {
                     Thread.sleep(5_000);
                 } catch (InterruptedException cancelled) {
                     interrupted.set(true);
+                    Thread.currentThread().interrupt(); // cooperative user code restores the interrupt
                     throw new IllegalStateException("startup cancelled", cancelled);
                 }
                 super.start();
@@ -446,6 +511,7 @@ class CoHostedServiceGroupTest {
         assertThrows(Exception.class, () -> MongooseServer.bootServer(config, rec -> { }));
         assertTrue(interrupted.get());
         assertTrue(web.closed);
+        assertFalse(interruptedAtClose.get(), "startup cancellation must not interrupt shared-thread cleanup");
         assertFalse(web.agentStarted);
         assertNull(web.stoppedAdmittingOn);
     }

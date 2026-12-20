@@ -2546,7 +2546,7 @@ public class MongooseServer implements MongooseServerController {
                 break;
             }
             if (state == LifecycleState.STOPPED) {
-                return StopResult.completed();
+                return lastStopResult;
             }
             if (state == LifecycleState.STOPPING || state == LifecycleState.STOPPING_BEFORE_START) {
                 log.info("server stop already in progress, or incomplete and resumed");
@@ -2625,7 +2625,7 @@ public class MongooseServer implements MongooseServerController {
             acquired = stopAttempt.tryLock(remainingStopNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS);
             if (!acquired) return blockedStop("another shutdown attempt is still running");
             if (lifecycleState.get() == LifecycleState.STOPPED) {
-                return StopResult.completed();
+                return lastStopResult;
             }
             // admission barrier: an add that passed its STOPPING check before the flip has finished creating its group
             // once this returns, so the snapshot below includes it; every later add sees STOPPING and is refused
@@ -2652,6 +2652,16 @@ public class MongooseServer implements MongooseServerController {
             } finally {
                 stopThread = null;
             }
+            // A failed callback on a joined agent is not a live thread. Preserve the outcome,
+            // but do not strand unrelated sinks, audit capture or other services on every retry.
+            var warnings = new java.util.ArrayList<String>();
+            composingServiceAgents.values().forEach(r -> r.group().collectCloseWarnings(warnings));
+            coHostedServiceAgents.values().forEach(g -> g.collectCloseWarnings(warnings));
+            composingEventProcessorAgents.forEach((name, runner) -> {
+                if (runner.group().peerWaitFailed()) warnings.add(name + ": peer release not confirmed");
+            });
+            warnings.sort(String::compareTo);
+            if (!warnings.isEmpty()) result = result.withWarnings(warnings);
             if (result.complete()) {
                 // the processors have stopped: close every audit capture still recording, so its queue is flushed and
                 // closed rather than left open until the JVM exits

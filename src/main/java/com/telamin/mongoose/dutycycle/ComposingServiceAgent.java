@@ -156,7 +156,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 starting = false;
             }
         } catch (RuntimeException | Error failed) {
-            synchronized (startupFence) { starting = false; }
+            synchronized (startupFence) {
+                // A cancellation interrupt belongs to the start, never to the host's
+                // subsequent journal, processor stop or teardown. No late interrupt
+                // can race this clear: cancelPendingStart checks starting under this lock.
+                if (starting && startCancelled && coHostedBy != null) Thread.interrupted();
+                starting = false;
+            }
             terminated();      // a failed onStart ends the loop before any work
             throw failed;
         }
@@ -197,6 +203,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private boolean stopping;
     private volatile boolean inputPending;
     private volatile RuntimeException closeFailure;
+    private volatile boolean flushFailed;
+
+    public void collectCloseWarnings(java.util.List<String> warnings) {
+        if (flushFailed) warnings.add(roleName() + ": replies not confirmed flushed");
+        if (closeFailure != null) warnings.add(roleName() + ": agent close failed");
+    }
 
     private org.agrona.concurrent.Agent delegate(ServiceAgent<?> service) {
         var agent = service.delegate();
@@ -339,12 +351,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                         if (super.doWork() == 0) Thread.onSpinWait();
                     }
                 } catch (Exception e) {
+                    flushFailed = true;
                     log.log(java.util.logging.Level.WARNING, "unwritten replies at close: " + roleName(), e);
                 }
             }
         } finally {
             // These delegates acquired service resources but never transferred to Agrona.
             for (ServiceAgent<?> pending; (pending = toAddList.poll()) != null; ) {
+                if (coHostedBy == null && !(pending.exportedService().instance() instanceof DrainingEventSource)) continue;
                 try { pending.delegate().onClose(); }
                 catch (RuntimeException e) { closeFailure = e; }
             }
