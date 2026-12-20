@@ -401,14 +401,8 @@ public final class LifecycleManager {
                 }
             }
             feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
-            Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
-            if (join(sources, feedDeadline)) {
-                progress.helpers.remove("feeds:stop");
-                if (feedsRunning.isEmpty() && unfenced.isEmpty()) progress.feedsStopped = true;
-            } else {
-                feedsRunning.add("<event sources stopping>");
-            }
-            if (!feedsRunning.isEmpty()) log.warning("feeds still stopping after their bound, carrying on: " + feedsRunning);
+            // A mixed group can have fenced its draining source but still be executing an
+            // ordinary source. The flow manager stops all ordinary sources together.
             if (!unfenced.isEmpty()) {
                 var pending = new java.util.TreeSet<>(unfenced);
                 pending.addAll(feedsRunning);
@@ -416,9 +410,17 @@ public final class LifecycleManager {
                 composingServiceAgents.forEach((k, v) -> {
                     if (!v.hostsOnlyEventSources()) pending.add(k);
                 });
-                return com.telamin.mongoose.StopResult.incomplete("admission not fenced: " + unfenced,
+                return com.telamin.mongoose.StopResult.incomplete("admission or source removal pending: " + unfenced,
                         java.util.List.copyOf(pending), servicesNotStopped(registeredServices));
             }
+            Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
+            if (join(sources, feedDeadline)) {
+                progress.helpers.remove("feeds:stop");
+                if (feedsRunning.isEmpty()) progress.feedsStopped = true;
+            } else {
+                feedsRunning.add("<event sources stopping>");
+            }
+            if (!feedsRunning.isEmpty()) log.warning("feeds still stopping after their bound, carrying on: " + feedsRunning);
         }
 
         // 3. drain

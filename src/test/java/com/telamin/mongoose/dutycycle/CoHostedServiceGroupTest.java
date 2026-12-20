@@ -491,6 +491,37 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void aMixedGroupMustQuiesceBeforeOrdinaryFeedTeardown() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var ordinary = new RecordingSource() {
+            @Override public int doWork() throws Exception {
+                entered.countDown();
+                release.await();
+                return super.doWork();
+            }
+        };
+        var draining = new AnsweringSource();
+        var config = MongooseServerConfig.builder().shutdownTimeoutMillis(700);
+        for (RecordingSource source : List.of(draining, ordinary)) {
+            String name = source == draining ? "web" : "other";
+            source.setName(name);
+            config.addEventFeed(EventFeedConfig.builder().instance(source).name(name).broadcast(true)
+                    .agent("mixed", new SleepingMillisIdleStrategy(1)).build());
+        }
+        var server = MongooseServer.bootServer(config.build(), rec -> { });
+        try {
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(server.shutdown().complete());
+            assertEquals(0, ordinary.stops.get(), "a live source must not be stopped");
+        } finally {
+            release.countDown();
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, ordinary.stops.get());
+    }
+
+    @Test
     void admissionFailureIsIncompleteUntilOwnerFencesOnRetry() throws Exception {
         var web = new AnsweringSource();
         var ordinary = new RecordingSource();

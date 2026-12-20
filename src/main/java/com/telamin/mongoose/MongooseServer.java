@@ -2684,11 +2684,13 @@ public class MongooseServer implements MongooseServerController {
                     java.util.concurrent.TimeUnit.NANOSECONDS.timedJoin(auditStopThread, left);
                 }
                 if (auditStopThread.isAlive()) {
-                    return lastStopResult = StopResult.incomplete(null, java.util.List.of("<audit capture stopping>"), java.util.List.of());
+                    return lastStopResult = StopResult.incomplete(null, java.util.List.of("<audit capture stopping>"),
+                            java.util.List.of()).withWarnings(warnings);
                 }
                 if (auditStopFailure != null) {
                     return lastStopResult = StopResult.incomplete(null,
-                            java.util.List.of("<audit capture stop failed: " + auditStopFailure + ">"), java.util.List.of());
+                            java.util.List.of("<audit capture stop failed: " + auditStopFailure + ">"),
+                            java.util.List.of()).withWarnings(warnings);
                 }
                 lastStopResult = result;            // before the latch: a woken awaitStopped reads this attempt
                 lifecycleState.set(LifecycleState.STOPPED);
@@ -2842,7 +2844,7 @@ public class MongooseServer implements MongooseServerController {
         boolean removed = group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
                 && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
         if (!removed) log.warning("ordinary source removal timed out: " + group.roleName());
-        return group.hostsDrainingSource() ? stopped : removed;
+        return stopped && removed;
     }
 
     /**

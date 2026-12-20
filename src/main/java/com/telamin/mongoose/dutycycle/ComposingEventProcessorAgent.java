@@ -910,7 +910,8 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 } catch (VirtualMachineError fatal) {
                     throw fatal;
                 } catch (Throwable failed) {
-                    if (failed instanceof Error || failed instanceof org.agrona.concurrent.AgentTerminationException) it.remove();
+                    if (failed instanceof Error || failed instanceof org.agrona.concurrent.AgentTerminationException
+                            || failed instanceof InterruptedException || failed instanceof java.nio.channels.ClosedByInterruptException) it.remove();
                     else if (!reportedWorkerFailure.add(worker)) continue;
                     log.log(java.util.logging.Level.WARNING, "worker failed during shutdown: " + worker.roleName(), failed);
                 }
