@@ -397,7 +397,11 @@ public void removeService(String serviceName)
 3. **Unbind before stop.** Only when every group has confirmed the withdrawal (`APPLIED`) is `service.stop()` called.
    If the replies arrive after the wait, the stop runs then, on a reply-executor thread.
 
-For an explicitly removed feed, the registry also runs `tearDown()` once. The feed name is
+An agent-hosted feed cannot be detached by registry withdrawal: the group would
+still call its delegate. Explicit `removeService` fails with `IllegalStateException`
+before changing that binding. Stop the owning group through server shutdown.
+
+For an explicitly removed non-agent feed, the registry also runs `tearDown()` once. The feed name is
 unavailable to a replacement until physical retirement succeeds, including withdrawal of
 aliases. Registration meanwhile throws `ServiceRegistrationException` without taking the name.
 After successful retirement a new feed can inherit the existing publisher and subscriber queues.

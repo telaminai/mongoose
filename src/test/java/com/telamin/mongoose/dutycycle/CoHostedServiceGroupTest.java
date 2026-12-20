@@ -974,6 +974,21 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void removalMustNotLeaveALiveAgentOnTheReplacementPublisher() throws Exception {
+        var web = new RecordingSource();
+        var server = boot(web, new RecordingSource(), "pg");
+        try {
+            await(() -> !web.workThreads.isEmpty(), "active source");
+            assertThrows(IllegalStateException.class, () -> server.removeService("web"));
+            assertEquals(0, web.stops.get());
+            web.offer("still active");
+            await(() -> web.publishedCount() == 1, "original owner");
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
     void failedStartFencesSiblingsBeforePooledCleanup() {
         var failed = new RecordingSource();
         failed.setName("failed");

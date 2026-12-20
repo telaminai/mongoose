@@ -907,6 +907,14 @@ public class MongooseServer implements MongooseServerController {
             serviceLock.lock();     // design PR 4: registry mutation and broadcast publication in one order
             try {
                 if (expected != null && registeredServices.get(serviceName) != expected) return;
+                var current = registeredServices.get(serviceName);
+                if (expected == null && current != null && current.instance() instanceof EventSource<?>
+                        && java.util.stream.Stream.concat(coHostedServiceAgents.values().stream(),
+                                composingServiceAgents.values().stream().map(r -> r.group()))
+                        .flatMap(group -> group.hostedServices().stream()).anyMatch(service -> service == current)) {
+                    // Registry withdrawal alone cannot take a delegate out of its owner's duty cycle.
+                    throw new IllegalStateException("cannot remove an agent-hosted feed while its group owns it: " + serviceName);
+                }
                 removed = registeredServices.remove(serviceName);
                 if (removed == null) return;
                 long removalId = serviceRemovalIds.incrementAndGet();
