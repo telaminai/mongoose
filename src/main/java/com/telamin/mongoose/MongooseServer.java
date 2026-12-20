@@ -339,7 +339,7 @@ public class MongooseServer implements MongooseServerController {
         // maps and flow manager by reference, so every call sees current state.
         com.telamin.mongoose.service.introspection.MongooseIntrospectionService introspection =
                 new com.telamin.mongoose.internal.DefaultMongooseIntrospection(
-                        composingEventProcessorAgents, composingServiceAgents, flowManager);
+                        composingEventProcessorAgents, composingServiceAgents, flowManager, coHostedServiceAgents);
         registerService(new Service<>(
                 introspection,
                 com.telamin.mongoose.service.introspection.MongooseIntrospectionService.class,
@@ -2371,8 +2371,10 @@ public class MongooseServer implements MongooseServerController {
             lifecycleManager.start(registeredServices, serviceGroups, processorGroups, flowManager, registeredAgentServices,
                     startupTimeoutMillis);
             awaitCoHosts(startupTimeoutMillis);
-            coHostStartCompleted = true;
-            coHostedServiceAgents.values().forEach(this::completeCoHostStart);
+            lifecycleManager.completeHostStartup(() -> {
+                coHostStartCompleted = true;
+                coHostedServiceAgents.values().forEach(this::completeCoHostStart);
+            });
         } catch (Throwable t) {
             if (isStopRequested() && !(t.getMessage() != null && t.getMessage().startsWith(LifecycleManager.STOPPED_DURING_START))) {
                 throw new IllegalStateException(LifecycleManager.STOPPED_DURING_START, t);
@@ -2839,7 +2841,8 @@ public class MongooseServer implements MongooseServerController {
         long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - System.nanoTime()));
         boolean removed = group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
                 && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
-        return stopped && removed;
+        if (!removed) log.warning("ordinary source removal timed out: " + group.roleName());
+        return group.hostsDrainingSource() ? stopped : removed;
     }
 
     /**

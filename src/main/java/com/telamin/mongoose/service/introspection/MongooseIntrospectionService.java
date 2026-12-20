@@ -38,6 +38,11 @@ public interface MongooseIntrospectionService {
      */
     Map<String, AgentGroupSnapshot> agentGroups();
 
+    /** Placement survives detach even when the live agent disappears from agentGroups(). */
+    record CoHostPlacement(String processorGroup, boolean running) {}
+
+    default Map<String, CoHostPlacement> coHostedGroups() { return Map.of(); }
+
     /**
      * Per-feed snapshot: every event feed currently dispatching, the agent
      * groups consuming it, and the queue paths involved.

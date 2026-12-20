@@ -591,6 +591,9 @@ public class EventFlowManager {
                         eventSource));
 
         EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) eventSourceQueuePublisher.queuePublisher();
+        if (com.telamin.mongoose.control.AgentThreads.isProcessorThread()) {
+            queuePublisher.sharedOwner(Thread.currentThread());
+        }
         FeedOverloadSettings overload = overloadByFeed.get(sourceName);
         if (overload != null) {
             queuePublisher.setOverload(overload);

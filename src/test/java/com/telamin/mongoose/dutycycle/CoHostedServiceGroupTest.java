@@ -349,6 +349,33 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void aBurstCannotSpinWaitingForItsOwnReader() throws Exception {
+        var burst = new java.util.concurrent.atomic.AtomicBoolean();
+        var web = new RecordingSource() {
+            volatile long drops;
+            volatile long turnNanos;
+            @Override public int doWork() throws Exception {
+                if (!burst.compareAndSet(true, false)) return super.doWork();
+                long start = System.nanoTime();
+                for (int i = 0; i < 2000; i++) publishNow("burst");
+                drops = output.droppedCount();
+                turnNanos = System.nanoTime() - start;
+                return 2000;
+            }
+        };
+        var server = boot(web, new InMemoryEventSource<>(), "pg");
+        try {
+            burst.set(true);
+            await(() -> web.turnNanos > 0, "burst returned");
+            assertTrue(web.drops > 0);
+            await(() -> EVENTS.size() + web.drops == 2000, "every event delivered or counted");
+            assertTrue(web.turnNanos < 2_000_000_000L, "a full target must not cost one spin deadline per item");
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
     void aWedgedPeerCannotKeepAnOtherwiseStoppedOwnerSpinning() {
         var release = new java.util.concurrent.atomic.AtomicBoolean();
         var stuck = new ObjectEventHandlerNode() {
@@ -466,11 +493,15 @@ class CoHostedServiceGroupTest {
     @Test
     void admissionFailureIsIncompleteUntilOwnerFencesOnRetry() throws Exception {
         var web = new AnsweringSource();
-        var server = boot(web, new InMemoryEventSource<>(), "pg");
+        var ordinary = new RecordingSource();
+        var server = boot(web, ordinary, "pg");
         try {
-            await(() -> web.agentStarted, "delegate ready");
+            await(() -> web.agentStarted && !ordinary.workThreads.isEmpty(), "delegates ready");
             web.rejectFence = true;
-            assertFalse(server.shutdown().complete());
+            var failed = server.shutdown();
+            assertFalse(failed.complete());
+            assertTrue(failed.groupsRunning().containsAll(List.of("pg", "web-agent")));
+            assertTrue(ordinary.closed, "a failed fence cannot keep an independent source running");
             assertFalse(web.closed);
         } finally {
             web.rejectFence = false;
@@ -607,6 +638,8 @@ class CoHostedServiceGroupTest {
                     .map(com.telamin.mongoose.service.introspection.MongooseIntrospectionService.class::cast)
                     .findFirst().orElseThrow();
             assertTrue(view.agentGroups().containsKey("web-agent"));
+            assertEquals("pg", view.coHostedGroups().get("web-agent").processorGroup());
+            assertTrue(view.coHostedGroups().get("web-agent").running());
             web.offer("before");
             await(() -> EVENTS.contains("before"), "co-hosted event handled");
             web.throwNext = new AgentTerminationException("co-hosted source ends");
@@ -614,6 +647,8 @@ class CoHostedServiceGroupTest {
             await(() -> server.servicesRegistered().stream().noneMatch(s -> s.instance() == web),
                     "detached service must not be injected into new processors");
             assertFalse(view.agentGroups().containsKey("web-agent"));
+            assertEquals("pg", view.coHostedGroups().get("web-agent").processorGroup());
+            assertFalse(view.coHostedGroups().get("web-agent").running());
             web.offer("after-termination");
             other.offer("other-after-termination");
             await(() -> EVENTS.contains("other-after-termination"), "the processor group still handles other feeds");

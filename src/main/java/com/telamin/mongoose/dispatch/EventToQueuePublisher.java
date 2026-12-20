@@ -2526,6 +2526,10 @@ public class EventToQueuePublisher<T> {
         }
     }
 
+    private volatile Thread sharedOwner;
+
+    void sharedOwner(Thread owner) { sharedOwner = owner; }
+
     private void writeToQueue(NamedQueue namedQueue, Object itemToPublish, long sequence) {
         OneToOneConcurrentArrayQueue<Object> targetQueue = namedQueue.targetQueue();
         boolean offered = false;
@@ -2545,7 +2549,9 @@ public class EventToQueuePublisher<T> {
                 if (!offered) {
                     if (startNs < 0) {
                         startNs = System.nanoTime();
-                        maxSpinNs = settingsOf(namedQueue).spinBoundNanos();
+                        // The owner cannot drain its own queue during publish. Never stall its
+                        // other readers or control work on a full peer either. Keep counted loss.
+                        maxSpinNs = sharedOwner == Thread.currentThread() ? 0 : settingsOf(namedQueue).spinBoundNanos();
                     } else if (System.nanoTime() - startNs > maxSpinNs) {
                         if (settingsOf(namedQueue).pauses() && currentDowngrade == null) notePauseFallback(namedQueue);
                         recordDrop(namedQueue, sequence, dropReason(namedQueue, maxSpinNs));

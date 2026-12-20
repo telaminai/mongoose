@@ -166,6 +166,10 @@ public final class LifecycleManager {
         }
     }
 
+    public void completeHostStartup(Runnable effect) {
+        startStep(effect, null);
+    }
+
     private void startStep(Runnable effect, Runnable cancel) {
         startStep(effect, cancel, null);
     }
@@ -369,16 +373,19 @@ public final class LifecycleManager {
                     System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(EVENT_SOURCE_REMOVAL_TIMEOUT_MILLIS));
             ConcurrentHashMap<String, GroupRunner> feedOnly = new ConcurrentHashMap<>();
             var unfenced = new java.util.ArrayList<String>();
-            composingServiceAgents.forEach((k, v) -> {
-                if (!v.hostsEventSource()) {
-                    return;
-                }
+            var feeds = composingServiceAgents.entrySet().stream().filter(e -> e.getValue().hostsEventSource())
+                    .filter(e -> !progress.sourcesRemoved.contains(e.getKey()))
+                    .sorted(java.util.Comparator.comparing(e -> !e.getValue().hasDrainingSource())).toList();
+            int remaining = feeds.size();
+            for (var entry : feeds) {
+                String k = entry.getKey();
+                var v = entry.getValue();
+                long bound = remainingMillis(feedDeadline) / remaining--;
                 if (v.hostsOnlyEventSources()) {
                     feedOnly.put(k, v);
-                } else if (!progress.sourcesRemoved.contains(k)) {
+                } else {
                     log.info("removing the event sources from shared service agent " + k);
                     try {
-                        long bound = remainingMillis(feedDeadline);
                         if (v.removeEventSources(bound)) {
                             progress.sourcesRemoved.add(k);
                         } else if (v.hasDrainingSource()) {
@@ -392,20 +399,26 @@ public final class LifecycleManager {
                         Thread.currentThread().interrupt();
                     }
                 }
-            });
-            if (!unfenced.isEmpty()) {
-                return com.telamin.mongoose.StopResult.incomplete("admission not fenced", unfenced,
-                        servicesNotStopped(registeredServices));
             }
             feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
             Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
             if (join(sources, feedDeadline)) {
                 progress.helpers.remove("feeds:stop");
-                if (feedsRunning.isEmpty()) progress.feedsStopped = true;
+                if (feedsRunning.isEmpty() && unfenced.isEmpty()) progress.feedsStopped = true;
             } else {
                 feedsRunning.add("<event sources stopping>");
             }
             if (!feedsRunning.isEmpty()) log.warning("feeds still stopping after their bound, carrying on: " + feedsRunning);
+            if (!unfenced.isEmpty()) {
+                var pending = new java.util.TreeSet<>(unfenced);
+                pending.addAll(feedsRunning);
+                pending.addAll(composingEventProcessorAgents.keySet());
+                composingServiceAgents.forEach((k, v) -> {
+                    if (!v.hostsOnlyEventSources()) pending.add(k);
+                });
+                return com.telamin.mongoose.StopResult.incomplete("admission not fenced: " + unfenced,
+                        java.util.List.copyOf(pending), servicesNotStopped(registeredServices));
+            }
         }
 
         // 3. drain

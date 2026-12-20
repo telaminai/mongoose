@@ -37,6 +37,8 @@ public class ThreadConfig {
      * Its event sources then publish and are dispatched on one thread with no hand-off. The processor group must
      * exist by the time the server starts; otherwise the start fails (never a silent fallback to a thread of its own).
      * The service group shares the processor group's idle strategy and core pinning, which win over this entry's.
+     * Its workers may close before standalone service agents. Standalone agents must not depend on them during
+     * shutdown. A processor must never synchronously wait on a worker sharing its own thread.
      */
     private String coHostProcessorGroup;
 
