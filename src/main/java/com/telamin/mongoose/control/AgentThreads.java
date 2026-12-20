@@ -12,25 +12,14 @@ package com.telamin.mongoose.control;
  */
 public final class AgentThreads {
 
-    private record Owner(Object identity, boolean processor) {}
-    private static final ThreadLocal<Owner> OWNER = new ThreadLocal<>();
+    private static final ThreadLocal<Object> OWNER = new ThreadLocal<>();
 
     private AgentThreads() {
     }
 
     /** Mark the current thread as an agent thread of {@code owner} (a server, or the group itself without one). */
     public static void enter(Object owner) {
-        OWNER.set(new Owner(owner, false));
-    }
-
-    /** The owner must yield to its readers, unlike a standalone source agent. */
-    public static void enterProcessor(Object owner) {
-        OWNER.set(new Owner(owner, true));
-    }
-
-    public static boolean isProcessorThread() {
-        Owner current = OWNER.get();
-        return current != null && current.processor();
+        OWNER.set(owner);
     }
 
     /** Clear the mark; called by the group after its {@code onClose}, on its own thread. */
@@ -45,7 +34,7 @@ public final class AgentThreads {
 
     /** True on an agent thread of {@code owner}. */
     public static boolean isAgentOf(Object owner) {
-        Owner current = OWNER.get();
-        return current != null && current.identity() == owner;
+        Object current = OWNER.get();
+        return current != null && current == owner;
     }
 }

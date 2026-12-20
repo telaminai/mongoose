@@ -5,6 +5,7 @@
 
 package com.telamin.mongoose.stress;
 
+import com.telamin.mongoose.connector.memory.StagedInput;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.input.EventFeed;
 import com.telamin.fluxtion.runtime.lifecycle.Lifecycle;
@@ -202,8 +203,8 @@ class ShutdownStormStressTest {
         CountDownLatch release = new CountDownLatch(1);
         var feed = new InMemoryEventSource<Object>() {
             String counts() {
-                return "accepted=" + acceptedCount() + " cutoff=" + admissionCutoff() + " published=" + publishedCount()
-                        + " discarded=" + discardedCount() + " queueDrops=" + output.droppedCount();
+                return "accepted=" + StagedInput.of(this).accepted() + " cutoff=" + StagedInput.of(this).cutoff() + " published=" + StagedInput.of(this).published()
+                        + " discarded=" + StagedInput.of(this).discarded() + " queueDrops=" + output.droppedCount();
             }
         };
         feed.setName("storm-feed");
@@ -241,7 +242,7 @@ class ShutdownStormStressTest {
             Thread feeder = new Thread(() -> {
                 long seq = 0;
                 while (loading.get()) {
-                    if (!feed.tryOffer("tick-" + seq)) break; // fenced, no reference transferred
+                    if (!StagedInput.of(feed).tryOffer("tick-" + seq)) break; // fenced, no reference transferred
                     seq++;
                     if (seq % 64 == 0) Thread.onSpinWait();
                     if (seq % 4096 == 0) ChaosWorkload.sleep(1);
@@ -357,8 +358,8 @@ class ShutdownStormStressTest {
             feeder.join(5_000);
             if (StressSupport.COHOST) {
                 System.out.println("staging " + index + ": " + feed.counts());
-                if (feed.admissionCutoff() < 0 || feed.publishedCount() + feed.discardedCount() != feed.acceptedCount()
-                        || feed.discardReleaseFailures() != 0) failures.add("cycle " + index + ": " + feed.counts());
+                if (StagedInput.of(feed).cutoff() < 0 || StagedInput.of(feed).published() + StagedInput.of(feed).discarded() != StagedInput.of(feed).accepted()
+                        || StagedInput.of(feed).releaseFailures() != 0) failures.add("cycle " + index + ": " + feed.counts());
             }
             admin.join(35_000);
             if (admin.isAlive()) failures.add("cycle " + index + ": the admin thread hung in a control call");

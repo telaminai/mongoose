@@ -7,7 +7,6 @@ package com.telamin.mongoose.connector.memory;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.mongoose.dispatch.EventToQueuePublisher;
-import com.telamin.mongoose.internal.QueuePayload;
 import com.telamin.mongoose.service.DrainingEventSource;
 import com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService;
 import lombok.Getter;
@@ -15,7 +14,6 @@ import lombok.Setter;
 import lombok.extern.java.Log;
 
 import java.util.List;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -27,10 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @SuppressWarnings("all")
 public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceService<T> {
 
-    // Yield to readers and control work even when offers never stop. Match the
-    // standard reader's per-turn batch; queue overload policy still applies.
-    private static final int MAX_PER_TURN = 64;
-    private final ConcurrentLinkedQueue<T> pending = new ConcurrentLinkedQueue<>();
+    final StagedInput<T> staging = new StagedInput<>(this instanceof DrainingEventSource);
     private final AtomicBoolean startComplete = new AtomicBoolean(false);
 
     @Getter
@@ -53,97 +48,6 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      * to wait for the next publish.
      */
     private volatile boolean publishToQueue = false;
-    /**
-     * Items accepted ({@link #offer}, {@link #publishNow}) and items whose publish has returned: the feed is caught up
-     * when they are equal (docs/design/feed-caught-up.md). Accepted is counted before the item is queued and published
-     * after its publish, so the host can only see BEHIND too long, never CAUGHT_UP with an item still on its way. The
-     * host evaluates this when it asks; the source reports no transitions, so it delivers no in-band status.
-     */
-    private final java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.atomic.AtomicLong published = new java.util.concurrent.atomic.AtomicLong();
-
-    private volatile Thread sharedOwner;
-    private volatile long cutoff = -1;
-    private volatile boolean discarding;
-    private long publishUntil;
-    private volatile boolean timedDrain;
-    private final java.util.concurrent.atomic.AtomicLong discarded = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.atomic.AtomicLong discardReleaseFailures = new java.util.concurrent.atomic.AtomicLong();
-
-    /** Bound explicitly by the hosting service, never inferred from an arbitrary caller's thread. */
-    public final void bindSharedOwner(Thread owner) {
-        sharedOwner = java.util.Objects.requireNonNull(owner);
-    }
-
-    /** Close admission before cleanup. Never hold the gate over mapping, reset or other user code. */
-    public final void fenceInput() {
-        synchronized (pending) {
-            if (cutoff < 0) cutoff = accepted.getAndSet(Long.MIN_VALUE);
-        }
-    }
-
-    /** Observations are independent; use after owner shutdown for final accounting. */
-    public final long acceptedCount() { return admitted(); }
-    public final long admissionCutoff() { return cutoff; }
-    public final long publishedCount() { return published.get(); }
-
-    /** Staged inputs discarded without dispatch. Not a count of per-subscriber drops. */
-    public final long discardedCount() { return discarded.get(); }
-
-    public final long discardReleaseFailures() { return discardReleaseFailures.get(); }
-
-    /** Stop accepting now. Publish the fixed cutoff to a shared owner already inside a turn. */
-    public final void fenceForDrain(long deadline) {
-        if (!(this instanceof DrainingEventSource) && !timedDrain) {
-            publishUntil = deadline;
-            timedDrain = true;
-        }
-        fenceInput();
-    }
-
-    /** Fence the whole group before a reset hook can re-enter a sibling feed. */
-    public final void fenceForShutdown() {
-        if (!(this instanceof DrainingEventSource)) discarding = true;
-        fenceInput();
-    }
-
-    /** Activation failure only: the delegate or its whole group failed, so there is no drain actor. */
-    public final void fenceUnstarted() {
-        discarding = true;
-        fenceInput();
-    }
-
-    /** Owner shutdown only. Every successful poll transfers exactly one input reference to cleanup. */
-    public final void discardStaged(int limit) {
-        if (cutoff < 0 || (this instanceof DrainingEventSource && !discarding)) return;
-        discarding = true;
-        for (int i = 0; i < limit; i++) {
-            T item = pending.poll();
-            if (item == null) break;
-            try {
-                var tracker = QueuePayload.trackerOf(item);
-                if (tracker != null) tracker.releaseReference();
-            } catch (VirtualMachineError fatal) {
-                throw fatal;
-            } catch (Throwable failure) {
-                // A throwing release may already have returned the object. Do not retry it.
-                if (discardReleaseFailures.incrementAndGet() == 1) {
-                    log.log(java.util.logging.Level.WARNING, "staged reference release failed", failure);
-                }
-            } finally {
-                discarded.incrementAndGet();
-            }
-        }
-    }
-
-    private long admitted() {
-        long count = accepted.get();
-        return count < 0 ? cutoff : count;
-    }
-
-    private void admit() {
-        if (accepted.incrementAndGet() < 0) throw new IllegalStateException("feed has stopped admitting input");
-    }
 
     public InMemoryEventSource() {
         super("inMemoryEventFeed");
@@ -161,12 +65,13 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      */
     private void probeFeedStatus(EventToQueuePublisher<?> publisher) {
         if (publisher != null) {
-            publisher.feedStatusProbe(() -> startComplete.get() && published.get() == admitted(), false);
+            publisher.feedStatusProbe(() -> startComplete.get() && staging.caughtUp(), false);
         }
     }
 
     @Override
     public void start() {
+        staging.started();
         // configure caching behavior on publisher
         output.setCacheEventLog(cacheEventLog);
         output.setRetainEventLogAfterStart(retainEventLogAfterStart);
@@ -186,89 +91,35 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         publishToQueue = true;
     }
 
-    /** As {@link #tryOffer}, throwing on a fenced non-null offer. Null remains a no-op. */
+    /** A fenced shared source refuses non-null offers. Null remains a no-op. */
     public void offer(T item) {
-        if (item != null && !tryOffer(item)) throw new IllegalStateException("feed has stopped admitting input");
+        if (item != null && !staging.tryOffer(item)) throw new IllegalStateException("feed has stopped admitting input");
     }
 
-    /**
-     * Transfer one input reference on success. False for null or after the admission fence;
-     * ownership stays with the caller on refusal. Acceptance is not a delivery receipt.
-     */
-    public final boolean tryOffer(T item) {
-        if (item == null) return false;
-        // Shared owners bind before going live. Serialize pre-start and shared offers with the
-        // cutoff so even a terminal close cannot overlook an accepted but not yet linked item.
-        if (!publishToQueue || sharedOwner != null) {
-            synchronized (pending) {
-                return enqueue(item);
-            }
-        }
-        return enqueue(item);
-    }
-
-    private boolean enqueue(T item) {
-        if (accepted.incrementAndGet() < 0) return false;
-        return pending.offer(item);
-    }
-
-    /** A handler pipe can have many producers; a shared source has only one dispatch owner. */
     void publishFromPipe(T item) {
-        if (sharedOwner != null && sharedOwner != Thread.currentThread()) offer(item);
+        if (staging.foreignOwner()) offer(item);
         else publishNow(item);
     }
 
-    /**
-     * Publish immediately bypassing internal queue. Respects caching state.
-     */
+    /** Immediate publication is restricted to the owner when sharing a processor. */
     public void publishNow(T item) {
         if (item == null) return;
-        if (sharedOwner != null && sharedOwner != Thread.currentThread()) {
-            throw new IllegalStateException("use offer from outside the co-host owner");
-        }
-        admit();
+        staging.beginImmediate();
+        publishItem(item);
+    }
+
+    void publishItem(T item) {
         try {
-            if (publishToQueue) {
-                output.publish(item);
-            } else {
-                output.publishOrCache(item);
-            }
+            if (publishToQueue) output.publish(item);
+            else output.publishOrCache(item);
         } finally {
-            published.incrementAndGet();
+            staging.attempted();
         }
-    }
-
-    /** For draining subclasses after they have fenced producers. Includes an offer still being enqueued. */
-    public boolean inputDrained() {
-        return stagingEmpty();
-    }
-
-    /** Non-overridable staging check, independent of any additional application drain. */
-    public final boolean stagingEmpty() {
-        return published.get() + discarded.get() == admitted();
     }
 
     @Override
     public int doWork() throws Exception {
-        if (discarding) return 0;
-        int count = 0;
-        T item;
-        // Standalone and manually pumped sources retain the drain-to-empty contract.
-        int limit = sharedOwner == null ? Integer.MAX_VALUE : MAX_PER_TURN;
-        while (count < limit && (limit == Integer.MAX_VALUE || !timedDrain || System.nanoTime() - publishUntil < 0)
-                && (item = pending.poll()) != null) {
-            try {
-                if (publishToQueue) {
-                    output.publish(item);
-                } else {
-                    output.publishOrCache(item);
-                }
-            } finally {
-                published.incrementAndGet();
-            }
-            count++;
-        }
-        return count;
+        return staging.drain(this);
     }
 
     @Override

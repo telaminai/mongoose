@@ -112,13 +112,14 @@ publication **before** shutdown if this loss is unacceptable. Use a draining
 source for strict input drain. Already published events keep their usual queue
 policy and drain deadline.
 
-Read `discardedCount()` and the per-feed shutdown warning separately from subscriber
+Read `StagedInput.of(source).discarded()` and the per-feed shutdown warning separately from subscriber
 drops. Failed or cancelled activation can also produce this warning: no agent
-ever became available to drain that staging, even for a strict feed.
+ever became available to drain that staging. A strict feed can also lose staged
+input if its owner terminates abnormally.
 After successful removal, accepted inputs equal completed publish attempts
 plus staged discards. Attempts include filtered or dropped items, not just deliveries.
 An unconfirmed release is counted separately and is not retried: it may already
-have returned the object. Check `discardReleaseFailures()` and investigate the cause.
+have returned the object. Check `StagedInput.of(source).releaseFailures()` and investigate the cause.
 Cleanup still costs time for each input, especially with user reset hooks. Bound
 admission upstream and retry an incomplete `shutdown()` after the owner makes
 progress; `awaitStopped()` does not resume it.

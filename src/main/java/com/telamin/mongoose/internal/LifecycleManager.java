@@ -376,6 +376,7 @@ public final class LifecycleManager {
         // 2. stop the feeds, bounded and capped (review of PR 2, finding 3): event-source-only groups close on tracked
         // helpers and the sources are stopped on one, so a feed that does not stop cannot hold the whole stop. The stop
         // carries on without it, and reports it at the end if it is still running then
+        boolean managed = composingServiceAgents.values().stream().anyMatch(g -> g.coHosted() || g.hasDrainingSource());
         java.util.List<String> feedsRunning = new java.util.ArrayList<>();
         if (!progress.feedsStopped) {
             log.info("stopping feeds");
@@ -407,8 +408,15 @@ public final class LifecycleManager {
                             && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
                         removed = releaseUnstarted(name, owner, feedDeadline);
                     }
-                    if (removed) progress.sourcesRemoved.add(name);
-                    else unfenced.add(name);
+                    if (removed) {
+                        progress.sourcesRemoved.add(name);
+                    } else if (group.coHosted() || group.hasDrainingSource() || remainingMillis(deadline) == 0) {
+                        unfenced.add(name);
+                    } else {
+                        // Preserve the dedicated runner's best-effort removal cap.
+                        log.warning("event sources in service agent " + name + " not removed, stopping them anyway");
+                        progress.sourcesRemoved.add(name);
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     unfenced.add(name);
@@ -426,12 +434,15 @@ public final class LifecycleManager {
                 return com.telamin.mongoose.StopResult.incomplete("admission or source removal pending: " + unfenced,
                         java.util.List.copyOf(pending), servicesNotStopped(registeredServices));
             }
-            // A standalone feed can be backlogged behind consumers being stopped.
-            // Start processor close as in the ordinary lifecycle, but do not touch
-            // the source lifecycle until its runner has really closed.
-            if (feedsRunning.isEmpty()) {
-                if (stopFeeds(flowManager, feedDeadline)) progress.feedsStopped = true;
-                else feedsRunning.add("<event sources stopping>");
+            if (!managed || feedsRunning.isEmpty()) {
+                Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(
+                        managed ? flowManager::stopBeforeDrain : flowManager::stop, "mongoose-stop-event-sources"));
+                if (join(sources, feedDeadline)) {
+                    progress.helpers.remove("feeds:stop");
+                    if (feedsRunning.isEmpty()) progress.feedsStopped = true;
+                } else {
+                    feedsRunning.add("<event sources stopping>");
+                }
             } else {
                 flowManager.cancelBlockedPublishes();
                 progress.warnings.add("feed close pending during processor shutdown: delivery unconfirmed");
@@ -459,28 +470,14 @@ public final class LifecycleManager {
         // the feeds stopped before the groups drained: commit what the groups have finished since (feed-delivery.md 4).
         // Only once every source has stopped: a committer may be called after its source's stop, never during it
         // (SourceCommitter.commitsAfterStop; review 3, item 5)
-        if (progress.feedsStopped && !commitOnce(flowManager, "drained", deadline)) {
-            var held = new java.util.ArrayList<>(composingEventProcessorAgents.keySet());
-            held.addAll(composingServiceAgents.keySet());
-            held.add("<drain commit pending>");
-            return com.telamin.mongoose.StopResult.incomplete(null, held, servicesNotStopped(registeredServices));
-        }
+        if (flowManager != null && progress.feedsStopped) flowManager.commitProcessedAfterStop();
 
         // 4. close processor groups, each from a tracked helper, joined with the deadline
         log.info("stopping event processor agents");
-        ConcurrentHashMap<String, GroupRunner> plainGroups = new ConcurrentHashMap<>();
-        ConcurrentHashMap<String, GroupRunner> hostGroups = new ConcurrentHashMap<>();
-        composingEventProcessorAgents.forEach((k, v) -> (v.hostsCoHosts() ? hostGroups : plainGroups).put(k, v));
-        java.util.List<String> running = closeAll("event processor agent", "processor:", plainGroups, deadline);
-        if (running.isEmpty() && !hostGroups.isEmpty()) {
-            com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.coordinateHostClose(
-                    hostGroups.values().stream().map(GroupRunner::getGroup)
-                            .filter(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::isInstance)
-                            .map(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::cast).toList(), deadline);
-            running = closeAll("event processor agent", "processor:", hostGroups, deadline);
-        } else if (!hostGroups.isEmpty()) {
-            running.addAll(hostGroups.keySet());     // never closed while another group may still use their co-hosts
-        }
+        java.util.List<String> running = managed
+                ? closeHostingGroups(composingEventProcessorAgents, deadline)
+                : closeAll("event processor agent", "processor:", composingEventProcessorAgents, deadline);
+        if (flowManager != null && progress.feedsStopped) flowManager.commitProcessedAfterStop();
         if (!running.isEmpty()) {
             java.util.List<String> services = servicesNotStopped(registeredServices);
             log.warning("stop incomplete: processor group(s) " + running + " did not close within the shutdown deadline;"
@@ -493,19 +490,26 @@ public final class LifecycleManager {
         // group is still closing (review of PR 2, finding 9)
         log.info("stopping agent hosted services");
         running = closeAll("service agent", "service:", composingServiceAgents, deadline);
-        if (!progress.feedsStopped && running.isEmpty()) {
-            if (stopFeeds(flowManager, deadline)) progress.feedsStopped = true;
-            else running.add("<event sources stopping>");
+        if (managed && !progress.feedsStopped && running.isEmpty()) {
+            progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
+        }
+        if (!progress.feedsStopped) {
+            // re-join what was left of phase 2 with what is left of the whole deadline
+            Thread sources = progress.helpers.get("feeds:stop");
+            if (sources == null || join(sources, deadline)) {
+                progress.helpers.remove("feeds:stop");
+                if (running.isEmpty()) progress.feedsStopped = true;
+                // the sources have stopped late, after the processor groups closed: their final commit now
+                if (flowManager != null) flowManager.commitProcessedAfterStop();
+            } else {
+                running.add("<event sources stopping>");
+            }
         }
         if (!running.isEmpty()) {
             java.util.List<String> services = servicesNotStopped(registeredServices);
             log.warning("stop incomplete: service group(s) " + running + " did not close within the shutdown deadline;"
                     + " services left running for them: " + services);
             return com.telamin.mongoose.StopResult.incomplete(null, running, services);
-        }
-        if (!commitOnce(flowManager, "closed", deadline)) {
-            return com.telamin.mongoose.StopResult.incomplete(null, java.util.List.of("<final commit pending>"),
-                    servicesNotStopped(registeredServices));
         }
         if (flowManager != null && (flowManager.hasDeferredStops() || progress.helpers.containsKey("feeds:finish"))) {
             Thread finish = progress.helpers.computeIfAbsent("feeds:finish",
@@ -537,24 +541,22 @@ public final class LifecycleManager {
         return true;
     }
 
-    private boolean stopFeeds(EventFlowManager flowManager, long deadline) {
-        Thread sources = progress.helpers.computeIfAbsent("feeds:stop",
-                k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
-        if (!join(sources, deadline)) return false;
-        progress.helpers.remove("feeds:stop");
-        return true;
-    }
-
-    /** A synchronous committer may block. Rejoin the same operation instead of repeating its side effects. */
-    private boolean commitOnce(EventFlowManager flow, String phase, long deadline) {
-        String key = "commit:" + phase;
-        if (flow == null || progress.closed.contains(key)) return true;
-        Thread task = progress.helpers.computeIfAbsent(key,
-                k -> helper(flow::commitProcessedAfterStop, "mongoose-feed-commit-" + phase));
-        if (!join(task, deadline)) return false;
-        progress.helpers.remove(key);
-        progress.closed.add(key);
-        return true;
+    private java.util.List<String> closeHostingGroups(
+            ConcurrentHashMap<String, ? extends GroupRunner> composingEventProcessorAgents, long deadline) {
+        ConcurrentHashMap<String, GroupRunner> plainGroups = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, GroupRunner> hostGroups = new ConcurrentHashMap<>();
+        composingEventProcessorAgents.forEach((k, v) -> (v.hostsCoHosts() ? hostGroups : plainGroups).put(k, v));
+        java.util.List<String> running = closeAll("event processor agent", "processor:", plainGroups, deadline);
+        if (running.isEmpty() && !hostGroups.isEmpty()) {
+            com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.coordinateHostClose(
+                    hostGroups.values().stream().map(GroupRunner::getGroup)
+                            .filter(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::isInstance)
+                            .map(com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent.class::cast).toList(), deadline);
+            running = closeAll("event processor agent", "processor:", hostGroups, deadline);
+        } else if (!hostGroups.isEmpty()) {
+            running.addAll(hostGroups.keySet());     // never closed while another group may still use their co-hosts
+        }
+        return running;
     }
 
     public void collectWarnings(java.util.Collection<String> warnings) {
@@ -678,6 +680,9 @@ public final class LifecycleManager {
         } catch (Throwable t) {
             log.log(java.util.logging.Level.WARNING, "composing " + kind + " " + name + " failed to close", t);
             throw t;
+        }
+        if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent services) {
+            services.cleanupAfterDeath();
         }
         // a group whose thread died never ran onClose (Agrona's close() returns at once for it): release what it held
         // here, now that its thread has ended, so its processors are stopped and its requests answered

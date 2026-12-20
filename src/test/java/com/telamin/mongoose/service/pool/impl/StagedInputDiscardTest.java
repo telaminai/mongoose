@@ -4,6 +4,15 @@ import com.telamin.fluxtion.runtime.event.NamedFeedEventImpl;
 import com.telamin.mongoose.connector.memory.InMemoryEventSource;
 import com.telamin.mongoose.service.pool.PoolAware;
 import org.junit.jupiter.api.Test;
+import com.telamin.mongoose.MongooseServer;
+import com.telamin.mongoose.config.EventFeedConfig;
+import com.telamin.mongoose.config.MongooseServerConfig;
+import com.telamin.mongoose.dutycycle.ComposingServiceAgent;
+import com.telamin.mongoose.service.DrainingEventSource;
+import com.telamin.mongoose.service.scheduler.DeadWheelScheduler;
+import org.agrona.concurrent.AgentTerminationException;
+import org.agrona.concurrent.SleepingMillisIdleStrategy;
+import com.telamin.mongoose.connector.memory.StagedInput;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -18,31 +27,31 @@ class StagedInputDiscardTest {
     @Test
     void discardReleasesOneReferencePerAcceptedInputEvenOnRetry() {
         var feed = new InMemoryEventSource<Object>();
-        feed.bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
         var resets = new AtomicInteger();
         var late = new AtomicInteger();
         var pool = new ObjectPoolManager<>(Item::new, item -> {
             resets.incrementAndGet();
-            if (feed.tryOffer(item)) late.incrementAndGet();
+            if (StagedInput.of(feed).tryOffer(item)) late.incrementAndGet();
         }, 3, 1);
         var first = pool.acquire();
         var second = pool.acquire();
         var refused = pool.acquire();
         first.tracker.acquireReference(); // a different holder must survive discard
         feed.offer(first);
-        assertTrue(feed.tryOffer(new NamedFeedEventImpl<>("wrapped").data(second)));
-        feed.fenceInput();
-        assertFalse(feed.tryOffer(refused));
+        assertTrue(StagedInput.of(feed).tryOffer(new NamedFeedEventImpl<>("wrapped").data(second)));
+        StagedInput.of(feed).fenceInput();
+        assertFalse(StagedInput.of(feed).tryOffer(refused));
         assertThrows(IllegalStateException.class, () -> feed.offer(refused));
-        feed.discardStaged(1);
-        assertFalse(feed.inputDrained());
+        StagedInput.of(feed).discardStaged(1);
+        assertFalse(StagedInput.of(feed).empty());
         assertEquals(1, first.tracker.currentRefCount());
-        feed.fenceInput();
-        feed.discardStaged(8);
-        feed.discardStaged(8);
-        assertTrue(feed.inputDrained());
-        assertEquals(2, feed.discardedCount());
-        assertEquals(0, feed.discardReleaseFailures());
+        StagedInput.of(feed).fenceInput();
+        StagedInput.of(feed).discardStaged(8);
+        StagedInput.of(feed).discardStaged(8);
+        assertTrue(StagedInput.of(feed).empty());
+        assertEquals(2, StagedInput.of(feed).discarded());
+        assertEquals(0, StagedInput.of(feed).releaseFailures());
         assertEquals(1, first.tracker.currentRefCount());
         assertEquals(0, second.tracker.currentRefCount());
         assertEquals(1, refused.tracker.currentRefCount());
@@ -62,10 +71,10 @@ class StagedInputDiscardTest {
         }, 2, 1);
         feed.offer(pool.acquire());
         feed.offer(pool.acquire());
-        feed.fenceInput();
-        feed.discardStaged(2);
-        assertEquals(2, feed.discardedCount());
-        assertEquals(0, feed.publishedCount());
+        StagedInput.of(feed).fenceInput();
+        StagedInput.of(feed).discardStaged(2);
+        assertEquals(2, StagedInput.of(feed).discarded());
+        assertEquals(0, StagedInput.of(feed).published());
         assertEquals(2, pool.availableCount());
     }
 
@@ -105,10 +114,10 @@ class StagedInputDiscardTest {
             server.shutdown();
         }
         assertEquals(start, feed.attempted);
-        assertFalse(feed.tryOffer("late"));
-        assertEquals(2, feed.discardedCount());
-        assertEquals(0, feed.publishedCount());
-        assertEquals(0, feed.discardReleaseFailures());
+        assertFalse(StagedInput.of(feed).tryOffer("late"));
+        assertEquals(2, StagedInput.of(feed).discarded());
+        assertEquals(0, StagedInput.of(feed).published());
+        assertEquals(0, StagedInput.of(feed).releaseFailures());
         assertEquals(1, held.tracker.currentRefCount());
         held.tracker.releaseReference();
         assertEquals(2, pool.availableCount());
@@ -120,7 +129,7 @@ class StagedInputDiscardTest {
     @Test
     void failureDoesNotReplayCleanupOrSkipTheNextInput() {
         var feed = new InMemoryEventSource<Object>();
-        feed.bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
         var attempts = new AtomicInteger();
         var pool = new ObjectPoolManager<>(Item::new, ignored -> {}, 1, 1);
         feed.offer((PoolAware) () -> {
@@ -128,12 +137,69 @@ class StagedInputDiscardTest {
             throw new IllegalStateException("tracker unavailable");
         });
         feed.offer(pool.acquire());
-        feed.fenceInput();
-        feed.discardStaged(10);
-        feed.discardStaged(10);
+        StagedInput.of(feed).fenceInput();
+        StagedInput.of(feed).discardStaged(10);
+        StagedInput.of(feed).discardStaged(10);
         assertEquals(1, attempts.get());
-        assertEquals(1, feed.discardReleaseFailures());
-        assertEquals(2, feed.discardedCount());
+        assertEquals(1, StagedInput.of(feed).releaseFailures());
+        assertEquals(2, StagedInput.of(feed).discarded());
         assertEquals(1, pool.availableCount());
+    }
+
+    enum End { TERMINATION, ERROR, STANDALONE, JOINED_OWNER }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(End.class)
+    void terminalCloseReleasesActivatedStrictStaging(End end) throws Exception {
+        class Strict extends InMemoryEventSource<Object> implements DrainingEventSource {
+            public void stopAdmitting() { }
+        }
+        var strict = new Strict();
+        var sibling = new Strict() {
+            @Override public int doWork() {
+                if (end == End.ERROR) throw new AssertionError("sibling");
+                throw new AgentTerminationException();
+            }
+        };
+        var resets = new AtomicInteger();
+        var pool = new ObjectPoolManager<>(Item::new, item -> resets.incrementAndGet(), 3, 1);
+        var items = java.util.List.of(pool.acquire(), pool.acquire(), pool.acquire());
+        items.forEach(strict::offer);
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var group = new ComposingServiceAgent("sources", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new DeadWheelScheduler());
+        if (end != End.STANDALONE) group.coHostedBy("pg");
+        for (var source : java.util.List.of(sibling, strict)) {
+            source.setName(source == strict ? "strict" : "sibling");
+            group.registerServer(EventFeedConfig.builder().name(source.getName()).instance(source)
+                    .agent("sources", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        }
+        try {
+            if (end == End.JOINED_OWNER) {
+                var owner = new java.util.concurrent.FutureTask<Void>(group::onStart, null);
+                var thread = new Thread(owner);
+                thread.start();
+                thread.join();
+                owner.get();
+            } else {
+                group.onStart();
+                group.startComplete();
+                if (end == End.ERROR) assertThrows(AssertionError.class, group::doWork);
+                else assertThrows(AgentTerminationException.class, group::doWork);
+            }
+        } finally {
+            group.onClose();
+            group.onClose();
+            server.shutdown();
+        }
+        var staging = StagedInput.of(strict);
+        assertFalse(staging.tryOffer("late"));
+        assertEquals(3, staging.accepted());
+        assertEquals(0, staging.published());
+        assertEquals(3, staging.discarded());
+        assertEquals(0, staging.releaseFailures());
+        assertEquals(3, resets.get());
+        assertEquals(3, pool.availableCount());
+        for (Item item : items) assertEquals(0, item.tracker.currentRefCount());
     }
 }

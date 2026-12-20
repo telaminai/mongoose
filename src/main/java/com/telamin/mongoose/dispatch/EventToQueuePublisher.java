@@ -2515,6 +2515,8 @@ public class EventToQueuePublisher<T> {
 
     private volatile Thread sharedOwner;
 
+    boolean hasSharedOwner() { return sharedOwner != null; }
+
     void sharedOwner(Thread owner) { sharedOwner = owner; }
 
     private void writeToQueue(NamedQueue namedQueue, Object itemToPublish, long sequence) {

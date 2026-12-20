@@ -9,14 +9,13 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   threads by default. A shared owner does not spin on full queues.
 - Plain co-hosted in-memory feeds attempt publication for half the shutdown removal
   budget, then discard and count unpublished staging;
-  published queues still drain. Use `tryOffer` to handle refusal without an exception.
+  published queues still drain. Use `StagedInput.of(source).tryOffer(item)` to handle refusal without an exception.
   `DrainingEventSource` retains strict input draining.
-- A non-agent feed name can be reused after successful stop and teardown.
-  Explicit removal of an agent-hosted feed is refused while the group owns it.
-  A pending or failed retirement prevents rebinding its publisher. A recoverable failure in
-  an ordinary worker's agent `onStart` is isolated; co-host startup remains fail-fast.
-- Mixed groups now require confirmed source removal before teardown. A stalled
-  callback can leave the server stopping; retry shutdown once it returns.
+- Co-hosted feeds require owner acknowledgement before teardown. Explicit
+  removal of a live co-hosted feed is refused. Hot replacement is deferred.
+  Ordinary workers keep Agrona activation and error reporting. See the
+  [threading model](../architecture/threading-model.md#optional-co-hosting)
+  for inherited limitations and the ordinary removal timeout.
 - `StopResult` keeps its six components. Use `shutdownReport()` to check completion
   and warnings together. Repeated calls after stop retain the final outcome.
 - Control enums and the sealed control-effect hierarchy gained co-host variants.

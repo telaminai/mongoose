@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package com.telamin.mongoose.dutycycle;
+
+import com.telamin.mongoose.connector.memory.InMemoryEventSource;
+import com.telamin.mongoose.connector.memory.StagedInput;
+import com.telamin.mongoose.dispatch.EventFlowManager;
+import com.telamin.mongoose.service.DrainingEventSource;
+import lombok.extern.java.Log;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.logging.Level;
+
+/** Optional per-group input and reply barrier. No user callback runs on the shutdown caller. */
+@Log
+final class CoHostShutdownCoordinator {
+    private record Input(String name, InMemoryEventSource<?> source, StagedInput<?> staging) {}
+    private final List<Input> inputs = new CopyOnWriteArrayList<>();
+    private final List<DrainingEventSource> started = new ArrayList<>();
+    private final Set<DrainingEventSource> fenced = Collections.newSetFromMap(new IdentityHashMap<>());
+    private volatile boolean flushFailed;
+    private volatile long closeDeadline = Long.MAX_VALUE;
+    private long publishUntil;
+
+    void track(String name, InMemoryEventSource<?> source) {
+        inputs.add(new Input(name, source, StagedInput.of(source)));
+    }
+
+    boolean hasStaging() { return !inputs.isEmpty(); }
+
+    void started(DrainingEventSource source) { started.add(source); }
+
+    void closeDeadline(long deadline) { closeDeadline = deadline; }
+
+    void request(long deadline) {
+        publishUntil = deadline;
+        for (var input : inputs) {
+            if (!input.staging.strict()) input.staging.fenceForDrain(deadline);
+        }
+    }
+
+    private boolean fenceSources() {
+        boolean success = true;
+        for (var source : started) {
+            if (fenced.contains(source)) continue;
+            try {
+                source.stopAdmitting();
+                fenced.add(source);
+            } catch (RuntimeException failed) {
+                success = false;
+                log.log(Level.WARNING, "stopAdmitting failed", failed);
+            }
+        }
+        return success;
+    }
+
+    // A failed fence is retryable. Pending work must continue on normal owner turns.
+    enum Progress { RETRY, PENDING, READY }
+
+    Progress quiesce(ComposingServiceAgent owner, CoHostedServiceGroup delegates,
+                     EventFlowManager flow, boolean firstTurn) {
+        if (firstTurn) {
+            for (var input : inputs) {
+                if (delegates.contains(input.source)) input.staging.fenceForDrain(publishUntil);
+                else input.staging.terminate();
+            }
+        }
+        if (System.nanoTime() - publishUntil >= 0) {
+            for (var input : inputs) if (!input.staging.strict()) input.staging.terminate();
+            for (var input : inputs) input.staging.discardStaged(8192);
+        }
+        if (!fenceSources()) return Progress.RETRY;
+        for (var source : fenced) if (!source.inputDrained()) return Progress.PENDING;
+        for (var input : inputs) if (!input.staging.empty()) return Progress.PENDING;
+        return flow.flushPending(owner.hostedServices()) ? Progress.READY : Progress.PENDING;
+    }
+
+    boolean drained() {
+        for (var source : fenced) if (!source.drained()) return false;
+        return true;
+    }
+
+    void fenceTerminal() {
+        // Fence every sibling before a pool reset can offer to any other input.
+        for (var input : inputs) input.staging.terminate();
+    }
+
+    void discardRemaining() {
+        for (var input : inputs) input.staging.discardStaged(Integer.MAX_VALUE);
+    }
+
+    void close(CoHostedServiceGroup delegates, boolean onOwner, boolean abnormal) {
+        if (started.isEmpty()) return;
+        if (!onOwner || abnormal) {
+            flushFailed = true;
+            if (onOwner) fenceSources();
+            return;
+        }
+        if (fenced.isEmpty()) return;
+        long end = Math.min(closeDeadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+                ComposingEventProcessorAgent.DRAIN_FLUSH_MILLIS));
+        try {
+            while (!drained()) {
+                if (System.nanoTime() - end >= 0) throw new IllegalStateException("reply flush timed out");
+                if (delegates.flushReplies() == 0) LockSupport.parkNanos(50_000);
+            }
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failed) {
+            flushFailed = true;
+            log.log(Level.WARNING, "unwritten replies at close", failed);
+        }
+    }
+
+    boolean flushFailed() { return flushFailed; }
+
+    void warnings(String group, List<String> warnings) {
+        for (var input : inputs) {
+            long lost = input.staging.discarded();
+            if (lost > 0) warnings.add(group + ": " + input.name + " discarded " + lost + " staged items");
+            long failed = input.staging.releaseFailures();
+            if (failed > 0) warnings.add(group + ": " + input.name + " unconfirmed releases: " + failed);
+        }
+        if (flushFailed) warnings.add(group + ": replies not confirmed flushed");
+    }
+}

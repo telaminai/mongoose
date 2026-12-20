@@ -100,14 +100,7 @@ public class EventFlowManager {
     private static final Logger LOG = Logger.getLogger(EventFlowManager.class.getName());
     private final AtomicBoolean stopped = new AtomicBoolean();
 
-    private final java.util.function.Function<String, com.telamin.fluxtion.runtime.service.Service<?>> registered;
-
     public EventFlowManager() {
-        this(name -> null);
-    }
-
-    public EventFlowManager(java.util.function.Function<String, com.telamin.fluxtion.runtime.service.Service<?>> registered) {
-        this.registered = registered;
         eventToInvokerFactoryMap.put(CallBackType.ON_EVENT_CALL_BACK, EventToOnEventInvokeStrategy::new);
     }
 
@@ -209,22 +202,6 @@ public class EventFlowManager {
     private volatile boolean deferredStops;
     private final AtomicBoolean finishingDrains = new AtomicBoolean();
 
-    // Failed agents lose their service name before final stop. A replacement
-    // can inherit the publisher, never the old instance's lifecycle obligation.
-    private final java.util.Set<LifeCycleEventSource<?>> withdrawn =
-            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
-
-    public void retainForStop(LifeCycleEventSource<?> source) {
-        withdrawn.add(source);
-    }
-
-    private void forEachStoppingSource(java.util.function.Consumer<LifeCycleEventSource> action) {
-        forEachLifeCycleEventSource(action);
-        for (var source : withdrawn.toArray(LifeCycleEventSource<?>[]::new)) {
-            if (!knowsEventSource(source)) action.accept(source);
-        }
-    }
-
     public boolean hasDeferredStops() { return deferredStops; }
 
     /** Stop ordinary sources; an answering source still owns live resources until its agent closes. */
@@ -235,7 +212,7 @@ public class EventFlowManager {
         if (!stopped.compareAndSet(false, true)) {
             return;
         }
-        forEachStoppingSource(source -> {
+        forEachLifeCycleEventSource(source -> {
             if (source instanceof com.telamin.mongoose.service.DrainingEventSource) {
                 deferredStops = true;
                 return;
@@ -247,7 +224,7 @@ public class EventFlowManager {
     /** Only after all owners have joined. One final acknowledgement, after the lifecycle callbacks. */
     public void finishDrainingSources() {
         if (!deferredStops || !finishingDrains.compareAndSet(false, true)) return;
-        forEachStoppingSource(source -> {
+        forEachLifeCycleEventSource(source -> {
             if (source instanceof com.telamin.mongoose.service.DrainingEventSource) stopSource(source);
         });
         eventSourceToQueueMap.forEach((key, p) -> {
@@ -613,26 +590,16 @@ public class EventFlowManager {
     public <T> EventToQueuePublisher<T> registerEventSource(String sourceName, EventSource<T> eventSource) {
         Objects.requireNonNull(eventSource, "eventSource must be non-null");
 
-        // The server reserves the live name. After removal, preserve the subscriber queues
-        // and sequence, but direct lifecycle, subscriptions and ownership to the replacement.
-        EventSource_QueuePublisher<?> entry = eventSourceToQueueMap.compute(
-                new EventSourceKey<>(sourceName), (key, previous) -> {
-                    var live = registered.apply(sourceName);
-                    if (live != null && live.instance() instanceof EventSource<?> && live.instance() != eventSource) {
-                        throw new IllegalStateException("superseded feed registration: " + sourceName);
-                    }
-                    if (previous == null) {
-                        return new EventSource_QueuePublisher<>(
-                                new EventToQueuePublisher<>(sourceName, countersService.feedPublishCounter(sourceName)),
-                                eventSource);
-                    }
-                    if (previous.eventSource() == eventSource && !previous.retired()) return previous;
-                    var publisher = (EventToQueuePublisher<T>) previous.queuePublisher();
-                    publisher.sharedOwner(null);
-                    return new EventSource_QueuePublisher<>(publisher, eventSource);
-                });
+        EventSource_QueuePublisher<?> eventSourceQueuePublisher = eventSourceToQueueMap.computeIfAbsent(
+                new EventSourceKey<>(sourceName),
+                eventSourceKey -> new EventSource_QueuePublisher<>(
+                        new EventToQueuePublisher<>(sourceName, countersService.feedPublishCounter(sourceName)),
+                        eventSource));
 
-        EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) entry.queuePublisher();
+        EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) eventSourceQueuePublisher.queuePublisher();
+        if (queuePublisher.hasSharedOwner() && eventSourceQueuePublisher.eventSource() != eventSource) {
+            throw new IllegalStateException("cannot replace co-hosted feed " + sourceName);
+        }
         FeedOverloadSettings overload = overloadByFeed.get(sourceName);
         if (overload != null) {
             queuePublisher.setOverload(overload);
@@ -645,21 +612,6 @@ public class EventFlowManager {
         }
         eventSource.setEventToQueuePublisher(queuePublisher);
         return queuePublisher;
-    }
-
-    /** Configure the publisher returned by registration. An override may own its own registry. */
-    public <T> void configureBinding(String name, EventSource<T> source, EventToQueuePublisher<T> publisher,
-                                     EventSource.EventWrapStrategy wrap, java.util.function.Function<T, ?> mapper,
-                                     boolean status) {
-        eventSourceToQueueMap.compute(new EventSourceKey<>(name), (key, entry) -> {
-            if (entry != null && (entry.retired() || entry.eventSource() != source || entry.queuePublisher() != publisher)) {
-                throw new IllegalStateException("superseded feed registration: " + name);
-            }
-            publisher.setEventWrapStrategy(wrap);
-            publisher.setDataMapper(mapper);
-            publisher.setDeliverFeedStatus(status);
-            return entry;
-        });
     }
 
     /** An empty input buffer alone is insufficient while cached PAUSE items are pending. */
@@ -833,15 +785,8 @@ public class EventFlowManager {
         eventSourceToQueueMap.forEach((key, value) -> appendQueueDetails(appendable, key.sourceName(), value.queuePublisher()));
     }
 
-    /** Registry retirement owns stop and teardown; keep the publisher and subscriptions for a successor. */
-    public void retireBinding(String name, EventSource<?> source) {
-        eventSourceToQueueMap.computeIfPresent(new EventSourceKey<>(name),
-                (key, entry) -> entry.eventSource() == source ? entry.retire() : entry);
-    }
-
     private void forEachLifeCycleEventSource(java.util.function.Consumer<LifeCycleEventSource> action) {
         eventSourceToQueueMap.values().stream()
-                .filter(entry -> !entry.retired())
                 .map(EventSource_QueuePublisher::eventSource)
                 .filter(LifeCycleEventSource.class::isInstance)
                 .map(LifeCycleEventSource.class::cast)
@@ -924,15 +869,7 @@ public class EventFlowManager {
         private int readers;
     }
 
-    private record EventSource_QueuePublisher<T>(EventToQueuePublisher<T> queuePublisher, EventSource<T> eventSource,
-                                                  boolean retired) {
-        EventSource_QueuePublisher(EventToQueuePublisher<T> publisher, EventSource<T> source) {
-            this(publisher, source, false);
-        }
-
-        EventSource_QueuePublisher<T> retire() {
-            return new EventSource_QueuePublisher<>(queuePublisher, eventSource, true);
-        }
+    private record EventSource_QueuePublisher<T>(EventToQueuePublisher<T> queuePublisher, EventSource<T> eventSource) {
     }
 
     private record EventSourceKey_Subscriber<T>(EventSourceKey<T> eventSourceKey, Object subscriber) {

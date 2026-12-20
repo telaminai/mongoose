@@ -10,6 +10,7 @@ import com.telamin.fluxtion.runtime.service.Service;
 import com.telamin.fluxtion.runtime.service.ServiceRegistryNode;
 import com.telamin.mongoose.MongooseServer;
 import com.telamin.mongoose.connector.memory.InMemoryEventSource;
+import com.telamin.mongoose.connector.memory.StagedInput;
 import com.telamin.mongoose.dispatch.EventFlowManager;
 import com.telamin.mongoose.internal.ServiceInjector;
 import com.telamin.mongoose.service.DrainingEventSource;
@@ -17,6 +18,7 @@ import com.telamin.mongoose.service.scheduler.DeadWheelScheduler;
 import com.telamin.mongoose.service.scheduler.SchedulerService;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.DynamicCompositeAgent;
+import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -45,6 +47,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      * queue is waited on, bounded, never thrown at the first attempt.
      */
     private final org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> toStartList =
+            new org.agrona.concurrent.ManyToOneConcurrentArrayQueue<>(128);
+    private final OneToOneConcurrentArrayQueue<ServiceAgent<?>> toAddList = new OneToOneConcurrentArrayQueue<>(128);
+    private final org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> toCallStartupCompleteList =
             new org.agrona.concurrent.ManyToOneConcurrentArrayQueue<>(128);
     private final ServiceRegistryNode serviceRegistry = new ServiceRegistryNode();
     private final AtomicBoolean startUpComplete = new AtomicBoolean(false);
@@ -75,6 +80,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             throw new IllegalStateException("service group " + roleName() + " is already co-hosted by " + coHostedBy);
         }
         this.coHostedBy = processorGroup;
+        if (managed == null) managed = new CoHostedServiceGroup();
     }
 
     /** The processor group driving this group on its thread, or null when the group has a thread of its own. */
@@ -92,32 +98,39 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     public <T> void registerServer(ServiceAgent<T> server) {
-        // One admission, one owner. A rejected offer cannot leave an add or completion behind.
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-        do {
-            synchronized (hostedAgents) {
-                if (stopping || endedAbnormally || closed) throw new IllegalStateException("group stopping: " + roleName());
-                if (hostedAgents.stream().anyMatch(a -> a.exportedService().serviceName().equals(
-                        server.exportedService().serviceName()))) {
-                    throw new IllegalStateException("duplicate hosted service " + server.exportedService().serviceName());
-                }
-                hostedAgents.add(server);
-                if (toStartList.offer(server)) {
-                    // Staging transfers at registration, not only after onStart:
-                    // a sibling can fail, or stop can overtake this mailbox entry.
-                    var exported = server.exportedService();
-                    if (coHostedBy != null && exported.instance() instanceof InMemoryEventSource<?> memory) {
-                        staged.add(new StagedInput(exported.serviceName(), memory));
-                    }
-                    return;
-                }
-                hostedAgents.remove(server);
-                if (coHostedBy != null) break;
+        var exported = server.exportedService();
+        if (coHostedBy == null && !(exported.instance() instanceof DrainingEventSource)) {
+            hostedAgents.add(server);
+            offerBounded(toStartList, server, "service start");
+            offerBounded(toCallStartupCompleteList, server, "service start-complete");
+            return;
+        }
+        synchronized (hostedAgents) {
+            if (stopping || endedAbnormally || closed) throw new IllegalStateException("group stopping: " + roleName());
+            if (hostedAgents.stream().anyMatch(a -> a.exportedService().serviceName().equals(exported.serviceName()))) {
+                throw new IllegalStateException("duplicate hosted service " + exported.serviceName());
             }
-            if (com.telamin.mongoose.control.AgentThreads.isAgentThread()) break;
+            if (managed == null) managed = new CoHostedServiceGroup();
+            hostedAgents.add(server);
+            if (!toStartList.offer(server)) {
+                hostedAgents.remove(server);
+                throw new IllegalStateException("service group " + roleName() + ": service start request refused: mailbox full");
+            }
+            if (exported.instance() instanceof InMemoryEventSource<?> memory) managed.drain.track(exported.serviceName(), memory);
+        }
+    }
+
+    /** Offer with a bounded back-off (10 s); never on an agent thread, which is refused at once. */
+    private void offerBounded(org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> queue, ServiceAgent<?> item,
+                              String what) {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (!queue.offer(item)) {
+            if (com.telamin.mongoose.control.AgentThreads.isAgentThread() || System.nanoTime() - deadline > 0) {
+                throw new IllegalStateException("service group " + roleName() + ": " + what + " request refused: mailbox full (capacity "
+                        + queue.capacity() + ")");
+            }
             java.util.concurrent.locks.LockSupport.parkNanos(50_000);
-        } while (System.nanoTime() < deadline);
-        throw new IllegalStateException("service group " + roleName() + ": service start request refused: mailbox full");
+        }
     }
 
     /** The thread that ran onStart: only it carries this group's agent mark. */
@@ -179,41 +192,20 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    /** Explicit delegate removals run on the owner, before its next duty turn. */
-    private final java.util.Queue<Runnable> onAgentThread = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    // Owner-thread only. A registered delegate is not ready for lifecycle messages
-    // until its own onStart has returned successfully.
-    // Stop diagnostics may read this list while an owner's activation is still in progress.
-    private record StagedInput(String name, InMemoryEventSource<?> memory) {}
-    private final java.util.List<StagedInput> staged = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private final java.util.List<DrainingEventSource> startedDrains = new java.util.ArrayList<>();
-    private final java.util.Set<DrainingEventSource> fenced = java.util.Collections.newSetFromMap(
-            new java.util.IdentityHashMap<>());
+    private volatile CoHostedServiceGroup managed;
     private volatile boolean stopping;
     private volatile RuntimeException closeFailure;
-    private volatile boolean flushFailed;
-    private volatile long closeDeadline = Long.MAX_VALUE;
 
-    public void closeDeadline(long deadline) { closeDeadline = deadline; }
+    public void closeDeadline(long deadline) {
+        if (managed != null) managed.drain.closeDeadline(deadline);
+    }
 
     public void collectCloseWarnings(java.util.List<String> warnings) {
         if (endedAbnormally) warnings.add(roleName() + ": owner ended abnormally");
-        for (var input : staged) {
-            var memory = input.memory();
-            long lost = memory.discardedCount();
-            if (lost > 0) warnings.add(roleName() + ": " + input.name() + " discarded " + lost + " staged items");
-            long failed = memory.discardReleaseFailures();
-            if (failed > 0) warnings.add(roleName() + ": " + input.name() + " unconfirmed releases: " + failed);
-        }
-        if (flushFailed) warnings.add(roleName() + ": replies not confirmed flushed");
+        if (managed != null) managed.drain.warnings(roleName(), warnings);
         if (closeFailure != null) warnings.add(roleName() + ": agent close failed");
     }
 
-    // Server registrations have a single owner-thread list. Agrona still drives the scheduler.
-    // Its remove slot is released *before* onClose, so it is not a lifecycle acknowledgement.
-    private final java.util.ArrayList<ServiceAgent<?>> active = new java.util.ArrayList<>();
-    private int next;
-    private int completed;
     private volatile boolean closed;
     private volatile boolean contained;
 
@@ -227,7 +219,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return closed || contained || agentThread == null;
     }
 
-    private void closeDelegate(ServiceAgent<?> service) {
+    void closeDelegate(ServiceAgent<?> service) {
         try {
             service.delegate().onClose();
         } catch (VirtualMachineError fatal) {
@@ -240,10 +232,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     private int runDelegates() throws Exception {
         int work = super.doWork();
-        // Resume at the following agent after a recoverable exception, as Agrona does.
-        while (next < active.size()) work += active.get(next++).delegate().doWork();
-        next = 0;
-        return work;
+        return managed == null ? work : work + managed.doWork();
     }
 
     /** True when a hosted service answers during the shutdown drain ({@link com.telamin.mongoose.service.DrainingEventSource}). */
@@ -255,21 +244,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     /** At most one outstanding shutdown command, retained across caller timeouts. */
     private volatile java.util.concurrent.CompletableFuture<Boolean> removal;
 
-    private long publishUntil;
-
-    public void requestSourceRemoval() {
-        requestSourceRemoval(System.nanoTime());
-    }
-
     public void requestSourceRemoval(long deadline) {
-        // The first request owns the publication budget, even after a failed strict fence.
-        if (removal == null) {
-            publishUntil = deadline;
-            // The owner might still be in a 64-item turn. Only it polls or releases items.
-            for (var input : staged) {
-                if (!(input.memory() instanceof DrainingEventSource)) input.memory().fenceForDrain(deadline);
-            }
-        }
+        if (removal == null && managed != null) managed.drain.request(deadline);
         if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
             removal = new java.util.concurrent.CompletableFuture<>();
         }
@@ -288,53 +264,34 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    // Only the owner mutates the active list. A false reply retries failed fences,
-    // never completed fences. No acknowledgement until the last onClose returns.
     private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request) {
-        if (!stopping) fenceStaging(true);
-        if (System.nanoTime() - publishUntil >= 0) {
-            // Disable publication on all siblings before the first reentrant pool reset.
-            for (var input : staged) input.memory().fenceForShutdown();
-            for (var input : staged) input.memory().discardStaged(8192);
-        }
-        boolean success = true;
-        for (var source : startedDrains) {
-            if (fenced.contains(source)) continue;
-            try {
-                source.stopAdmitting();
-                fenced.add(source);
-            } catch (RuntimeException failed) {
-                success = false;
-                log.log(java.util.logging.Level.WARNING, "stopAdmitting failed: " + roleName(), failed);
+        boolean first = !stopping;
+        stopRegistrations();
+        if (managed != null) {
+            switch (managed.drain.quiesce(this, managed, eventFlowManager, first)) {
+                case RETRY -> { request.complete(false); return; }
+                case PENDING -> { return; }
+                case READY -> { }
             }
         }
-        if (!success) {
-            request.complete(false);
-            return;
-        }
-        for (var source : fenced) if (!source.inputDrained()) return;
-        for (var input : staged) if (!input.memory().stagingEmpty()) return;
-        if ((!fenced.isEmpty() || !staged.isEmpty()) && !eventFlowManager.flushPending(hostedServices())) return;
-        removeOnOwner(s -> s.exportedService().instance() instanceof com.telamin.mongoose.service.EventSource
-                && !(s.exportedService().instance() instanceof DrainingEventSource));
-        request.complete(true);
-    }
-
-    /** On this group's thread: true when every hosted {@link com.telamin.mongoose.service.DrainingEventSource} reports drained. */
-    public boolean drainingSourcesDrained() {
-        for (var source : fenced) if (!source.drained()) return false;
-        return true;
+        if (removeOnOwner(s -> s.exportedService().instance() instanceof com.telamin.mongoose.service.EventSource
+                && !(s.exportedService().instance() instanceof DrainingEventSource))) request.complete(true);
     }
 
     @Override
     public int doWork() throws Exception {
         try {
-            if (!stopping && startUpComplete.get()) completeStarts();
-            for (Runnable action; (action = onAgentThread.poll()) != null; ) action.run();
+            if (managed == null && removal == null) {
+                checkForAdded();
+                return super.doWork();
+            }
             var request = removal;
             if (request != null && !request.isDone()) quiesce(request);
-            if (!stopping && !toStartList.isEmpty()) checkForAdded();
-            if (coHostedBy != null && !startUpComplete.get() && !stopping) return 0;
+            if (!stopping) {
+                checkForAdded();
+                if (managed != null && startUpComplete.get()) managed.completeStarts();
+                else if (coHostedBy != null) return 0;
+            }
             return runDelegates();
         } catch (Error | org.agrona.concurrent.AgentTerminationException ending) {
             terminated();      // Agrona ends this loop for these: the thread will not do more work
@@ -355,97 +312,84 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      */
     public boolean removeHostedAgents(java.util.function.Predicate<ServiceAgent<?>> which, long timeoutMillis)
             throws InterruptedException {
-        if (closed) return true;
-        var done = new java.util.concurrent.CountDownLatch(1);
-        onAgentThread.add(() -> {
-            removeOnOwner(which);
-            done.countDown();
-        });
-        return done.await(Math.max(0, timeoutMillis), java.util.concurrent.TimeUnit.MILLISECONDS) || closed;
-    }
-
-    private void removeOnOwner(java.util.function.Predicate<ServiceAgent<?>> which) {
-        for (int i = 0; i < active.size();) {
-            var service = active.get(i);
-            if (!which.test(service)) {
-                i++;
+        if (managed != null) throw new IllegalStateException("managed delegates require owner shutdown");
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeoutMillis));
+        for (ServiceAgent<?> serviceAgent : hostedAgents) {
+            if (!which.test(serviceAgent)) {
                 continue;
             }
-            active.remove(i);
-            if (i < next) next--;
-            if (i < completed) completed--;
-            closeDelegate(service);
+            try {
+                while (!tryRemove(serviceAgent.delegate())) {   // another removal is still pending
+                    if (System.nanoTime() - deadline >= 0) return false;
+                    Thread.sleep(1);
+                }
+                while (!hasRemoveAgentCompleted()) {
+                    if (System.nanoTime() - deadline >= 0) return false;
+                    Thread.sleep(1);
+                }
+            } catch (IllegalStateException notActive) {
+                return true;   // the group is not (or no longer) running: none of its agents run
+            }
         }
+        return true;
     }
 
-    /** Only after cancellation/terminal refusal proves the owner cannot claim this group. */
+    // Agrona releases its removal slot before onClose returns. Only advance the
+    // iterator on a subsequent owner turn, never on a shutdown helper.
+    private java.util.Iterator<ServiceAgent<?>> removing;
+
+    private boolean removeOnOwner(java.util.function.Predicate<ServiceAgent<?>> which) {
+        if (managed != null) managed.remove(which, this);
+        if (coHostedBy != null) return true;
+        if (removing == null) removing = hostedAgents.iterator();
+        while (removing.hasNext()) {
+            ServiceAgent<?> service = removing.next();
+            if (!(service.exportedService().instance() instanceof DrainingEventSource) && which.test(service)) {
+                if (!tryRemove(service.delegate())) removing = null;
+                return false;
+            }
+        }
+        removing = null;
+        return true;
+    }
+
     public boolean unstartedStaging() {
-        return agentThread == null && !staged.isEmpty();
+        return agentThread == null && managed != null && managed.drain.hasStaging();
+    }
+
+    private void stopRegistrations() {
+        synchronized (hostedAgents) {
+            stopping = true;
+        }
     }
 
     public void discardUnstartedStaging() {
         if (agentThread != null) throw new IllegalStateException("group started: " + roleName());
-        fenceStaging();
-        for (var input : staged) input.memory().discardStaged(Integer.MAX_VALUE);
-    }
-
-    private void fenceStaging() {
-        fenceStaging(false);
-    }
-
-    private void fenceStaging(boolean graceful) {
-        synchronized (hostedAgents) {
-            stopping = true;
-        }
-        for (var input : staged) {
-            var memory = input.memory();
-            if (memory instanceof DrainingEventSource && (!activated || startedDrains.stream().noneMatch(d -> d == memory))) {
-                memory.fenceUnstarted();
-            } else if (graceful && active.stream().anyMatch(a -> a.exportedService().instance() == memory)) {
-                memory.fenceForDrain(publishUntil);
-            } else {
-                memory.fenceForShutdown();
-            }
-        }
+        stopRegistrations();
+        managed.drain.fenceTerminal();
+        managed.drain.discardRemaining();
     }
 
     @Override
     public void onClose() {
-        log.info("onClose");
+        if (closed) return;
+        stopRegistrations();
         try {
-            if ((Thread.currentThread() != agentThread || endedAbnormally) && !startedDrains.isEmpty()) {
-                flushFailed = true;
-            }
-            if (Thread.currentThread() == agentThread && !fenced.isEmpty() && !endedAbnormally) {
-                long end = Math.min(closeDeadline, System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
-                        ComposingEventProcessorAgent.DRAIN_FLUSH_MILLIS));
-                try {
-                    while (!drainingSourcesDrained()) {
-                        if (System.nanoTime() - end >= 0) throw new IllegalStateException("flush timed out: " + roleName());
-                        int work = 0;
-                        for (var service : active) {
-                            if (service.exportedService().instance() instanceof DrainingEventSource) {
-                                work += service.delegate().doWork();
-                            }
-                        }
-                        if (work == 0) java.util.concurrent.locks.LockSupport.parkNanos(50_000);
-                    }
-                } catch (VirtualMachineError fatal) {
-                    throw fatal;
-                } catch (Throwable e) {
-                    flushFailed = true;
-                    log.log(java.util.logging.Level.WARNING, "unwritten replies at close: " + roleName(), e);
-                }
+            if (managed != null) {
+                managed.drain.fenceTerminal();
+                managed.drain.close(managed, Thread.currentThread() == agentThread, endedAbnormally);
             }
         } finally {
-            fenceStaging();
-            for (var input : staged) input.memory().discardStaged(Integer.MAX_VALUE);
-            for (var service : active) closeDelegate(service);
-            active.clear();
+            if (managed != null) {
+                managed.drain.discardRemaining();
+                managed.remove(service -> true, this);
+            }
             try {
                 super.onClose();
-            } catch (RuntimeException e) {
-                closeFailure = e;
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable failure) {
+                closeFailure = new IllegalStateException("agent close failed: " + roleName(), failure);
             } finally {
                 closed = true;
                 var waiting = removal;
@@ -457,9 +401,16 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         if (closeFailure != null) throw closeFailure;
     }
 
-    boolean flushFailed() { return flushFailed; }
+    /** A dead standalone owner can skip Agrona close entirely. Never re-run a live owner's callbacks. */
+    public void cleanupAfterDeath() {
+        Thread owner = agentThread;
+        if (managed != null && !closed && owner != null && !owner.isAlive()) {
+            terminated();
+            onClose();
+        }
+    }
 
-    public RuntimeException closeFailure() { return closeFailure; }
+    boolean flushFailed() { return managed != null && managed.drain.flushFailed(); }
 
     int progressDuringStop() throws Exception {
         return runDelegates();
@@ -479,73 +430,61 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         Object instance = exported.instance();
         if (coHostedBy != null) {
             eventFlowManager.bindSharedOwner(instance);
-            if (instance instanceof InMemoryEventSource<?> memory) memory.bindSharedOwner(agentThread);
+            if (instance instanceof InMemoryEventSource<?> memory) StagedInput.of(memory).bindSharedOwner(agentThread);
         }
         exported.start();
         if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
     }
 
     private void checkForAdded() {
-        // Own-thread groups historically registered the whole batch before the first
-        // delegate's onStart. In particular later siblings may inject earlier workers.
-        var ready = new java.util.ArrayDeque<ServiceAgent<?>>();
-        while (!stopping && !startCancelled) {
-            ServiceAgent<?> service = toStartList.poll();
-            boolean prepared = service == null;
-            if (prepared) service = ready.poll();
-            if (service == null) break;
-            var exported = service.exportedService();
-            boolean startingDelegate = false;
-            try {
-                if (!prepared) {
+        if (!toStartList.isEmpty()) {
+            toStartList.drain(service -> {
+                if (coHostedBy == null && !(service.exportedService().instance() instanceof DrainingEventSource)) {
+                    toAddList.add(service);
                     prepare(service);
-                    // At runtime a later preparation can fail without terminating the group.
-                    // Activate each addition before attempting the next one.
-                    if (coHostedBy == null && !activated) {
-                        ready.add(service);
-                        continue;
-                    }
+                } else {
+                    activateManaged(service);
                 }
-                Object instance = exported.instance();
-                startingDelegate = true;
-                service.delegate().onStart();
-                startingDelegate = false;
-                mongooseServer.agentServiceActivated(exported);
-                active.add(service);
-                if (coHostedBy == null && instance instanceof DrainingEventSource
-                        && instance instanceof InMemoryEventSource<?> memory) {
-                    staged.add(new StagedInput(exported.serviceName(), memory));
-                }
-                if (exported.instance() instanceof DrainingEventSource source) startedDrains.add(source);
-            } catch (RuntimeException | Error failed) {
-                if (coHostedBy != null && !activated) fenceStaging();
-                if (exported.instance() instanceof InMemoryEventSource<?> memory && coHostedBy != null) {
-                    memory.fenceUnstarted();
-                    memory.discardStaged(Integer.MAX_VALUE);
-                }
-                // Stop discovers ownership from hostedAgents, including during a failed activation.
-                closeDelegate(service);
-                try {
-                    mongooseServer.agentServiceFailed(exported);
-                } catch (RuntimeException retirementFailure) {
-                    if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
-                } finally {
-                    hostedAgents.remove(service);
-                }
-                // Standalone delegates used to be added to Agrona after group start.
-                // A recoverable onStart failure must not abort the whole group.
-                if (coHostedBy == null && startingDelegate && failed instanceof RuntimeException
-                        && !(failed instanceof org.agrona.concurrent.AgentTerminationException)) {
-                    log.log(java.util.logging.Level.WARNING, "delegate start failed: " + exported.serviceName(), failed);
-                    continue;
-                }
-                throw failed;
-            }
+            });
         }
-        if (startUpComplete.get()) completeStarts();
+
+        if (!toAddList.isEmpty() && status() == Status.ACTIVE && tryAdd(toAddList.peek().delegate())) {
+            toAddList.poll();
+        }
+
+        if (startUpComplete.get() & !toCallStartupCompleteList.isEmpty()) {
+            toCallStartupCompleteList.drain(s -> {
+                s.exportedService().startComplete();
+            });
+        }
     }
 
-    private void completeStarts() {
-        while (completed < active.size()) active.get(completed++).exportedService().startComplete();
+    private void activateManaged(ServiceAgent<?> service) {
+        var exported = service.exportedService();
+        Object instance = exported.instance();
+        try {
+            prepare(service);
+            managed.activate(service);
+            if (instance instanceof DrainingEventSource source) managed.drain.started(source);
+            mongooseServer.agentServiceActivated(exported);
+        } catch (RuntimeException | Error failed) {
+            if (!activated) {
+                stopRegistrations();
+                managed.drain.fenceTerminal();
+            }
+            if (instance instanceof InMemoryEventSource<?> memory) {
+                StagedInput.of(memory).terminate();
+                StagedInput.of(memory).discardStaged(Integer.MAX_VALUE);
+            }
+            if (!managed.contains(instance)) closeDelegate(service);
+            try {
+                mongooseServer.agentServiceFailed(exported);
+            } catch (RuntimeException retirementFailure) {
+                if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
+            } finally {
+                hostedAgents.remove(service);
+            }
+            throw failed;
+        }
     }
 }

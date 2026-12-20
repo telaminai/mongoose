@@ -397,16 +397,11 @@ public void removeService(String serviceName)
 3. **Unbind before stop.** Only when every group has confirmed the withdrawal (`APPLIED`) is `service.stop()` called.
    If the replies arrive after the wait, the stop runs then, on a reply-executor thread.
 
-An agent-hosted feed cannot be detached by registry withdrawal: the group would
-still call its delegate. Explicit `removeService` fails with `IllegalStateException`
-before changing that binding. Stop the owning group through server shutdown.
-
-For an explicitly removed non-agent feed, the registry also runs `tearDown()` once. The feed name is
-unavailable to a replacement until physical retirement succeeds, including withdrawal of
-aliases. Registration meanwhile throws `ServiceRegistrationException` without taking the name.
-After successful retirement a new feed can inherit the existing publisher and subscriber queues.
-The original feed must stop all producers in its lifecycle callbacks. A failed agent withdrawn
-by the framework keeps its separate, flow-owned final cleanup.
+Explicit removal of a co-hosted feed is refused while its owner can still call
+its delegate. Shut down the server to release it. The shared publisher cannot
+be rebound to another source. Ordinary feed registration and removal retain
+their existing semantics. Hot replacement and migration of queued data are
+outside this feature.
 
 **Retained ownership.** If any group did not confirm the withdrawal (it missed the broadcast, a
 `@ServiceDeregistered` handler threw, or a group failed), the service is **not** stopped. The server keeps owning it,
@@ -486,8 +481,11 @@ One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop
 1. Fence startup: ask an in-progress startup step to return, and wait for it.
 2. Request source removal from all mixed and co-hosted owners before waiting. Close ordinary
    feed-only groups concurrently. All share one deadline capped at 5 s; it is not divided by
-   the group count. A pending removal leaves the stop incomplete, not permission to call
-   `stop()` against a live source. Retry after the owner returns. Draining sources fence
+   the group count. A pending co-hosted or strict removal leaves shutdown
+   incomplete. Retry after the owner returns. Ordinary mixed groups wait for
+   owner acknowledgement within the removal budget. If the overall deadline
+   expires first, retry shutdown. If only the five-second cap expires, ordinary
+   removal remains best effort. Draining sources fence
    admission and finish staged input on their owner; their final stop follows owner close.
    Active plain co-hosted in-memory feeds can publish admitted input until the midpoint
    of the original removal budget. They then discard unpublished staging in bounded
@@ -496,7 +494,7 @@ One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop
    input is not an acknowledgement or a per-queue drop. The final shutdown report
    identifies the group, feed and loss count even when shutdown completes.
    A standalone feed-only runner still closing at the bound does not block processor close.
-   Delivery is then unconfirmed. Source teardown waits for runner close.
+   Delivery is then unconfirmed. With co-hosting or strict draining, source teardown waits for runner close.
 3. Drain events already queued to processors, at most `shutdownDrainTimeoutMillis` (default 2000 ms). On expiry,
    log the pending count and proceed to release the queues; remaining entries may be dropped, not delivered.
 4. Close ordinary processor groups before those hosting services. Hosting groups keep workers

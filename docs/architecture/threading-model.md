@@ -70,7 +70,8 @@ A shared thread still dispatches through the normal event queue. Keep turns fini
 wait synchronously for the processor, another co-host or a reply that needs this thread.
 An in-memory co-host publishes up to 64 items per turn. Use `offer` across threads;
 a handler pipe automatically queues a foreign publisher's value for its owner.
-Direct `publishNow` is owner-only when shared. A successful `tryOffer(item)` transfers
+Direct `publishNow` is owner-only when shared. A successful
+`StagedInput.of(source).tryOffer(item)` transfers
 one input reference, not a guarantee of delivery. It returns false after the fence or
 for null. On refusal the caller still owns the item. `offer` throws for a fenced
 non-null input. Never release a pooled reference again after a successful transfer.
@@ -86,7 +87,17 @@ its producers and continues processing staged input until `inputDrained()`; resp
 flushing is a separate step. This strict contract starts with successful agent
 and group activation. An in-memory co-host whose group fails or is cancelled has no
 drain actor: fence and release its staged input, count it, and report the loss.
-The server cannot see inside an arbitrary source.
+This also applies to a strict in-memory source after abnormal owner termination.
+A retryable timeout with a live owner preserves strict input. The server cannot
+see inside an arbitrary source.
+
+Ordinary workers still use Agrona's dynamic composite and its error handler.
+They retain the existing lifecycle limitations. A delegate that never starts may
+never receive `onClose`. A sibling can retain an injected service whose delegate
+failed to start. After the five-second removal cap an ordinary source can be
+stopped while still running if the server has shutdown time left. Removing an
+ordinary feed explicitly can lead to another stop at shutdown. Do not rely on
+feed-name reuse to reset pending publications, cached data or acknowledgements.
 
 Co-hosted workers close with their processor group, **before** standalone workers.
 Do not call a co-host from a standalone worker during shutdown. A fatal owner failure

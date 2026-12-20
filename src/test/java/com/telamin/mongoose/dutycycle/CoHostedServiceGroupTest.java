@@ -1,5 +1,6 @@
 package com.telamin.mongoose.dutycycle;
 
+import com.telamin.mongoose.connector.memory.StagedInput;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.input.EventFeed;
 import com.telamin.fluxtion.runtime.node.ObjectEventHandlerNode;
@@ -416,8 +417,8 @@ class CoHostedServiceGroupTest {
             server.registerWorkerService(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
                     .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
             assertFalse(server.shutdown().complete());
-            assertFalse(source.tryOffer("late"));
-            assertEquals(1, source.discardedCount());
+            assertFalse(StagedInput.of(source).tryOffer("late"));
+            assertEquals(1, StagedInput.of(source).discarded());
             assertTrue(source.workThreads.isEmpty());
         } finally {
             release.countDown();
@@ -561,7 +562,7 @@ class CoHostedServiceGroupTest {
     void plainCoHostDrainsSmallBacklogAcrossTurnsBeforeDiscard() {
         var source = new RecordingSource() {
             @Override public int doWork() throws Exception {
-                return admissionCutoff() < 0 ? 0 : super.doWork();
+                return StagedInput.of(this).cutoff() < 0 ? 0 : super.doWork();
             }
         };
         var server = boot(source, new InMemoryEventSource<>(), "pg");
@@ -569,8 +570,8 @@ class CoHostedServiceGroupTest {
             for (int i = 0; i < 129; i++) source.offer("item" + i);
             var report = server.shutdownReport();
             assertTrue(report.result().complete(), report.toString());
-            assertEquals(0, source.discardedCount());
-            assertEquals(129, source.publishedCount());
+            assertEquals(0, StagedInput.of(source).discarded());
+            assertEquals(129, StagedInput.of(source).published());
             assertEquals(java.util.stream.IntStream.range(0, 129).mapToObj(i -> "item" + i).toList(), EVENTS);
             assertTrue(report.warnings().isEmpty());
         } finally {
@@ -836,16 +837,16 @@ class CoHostedServiceGroupTest {
             strict.offer("strict");
             plain.offer("stalled");
             assertFalse(server.shutdown().complete());
-            assertEquals(1, plain.discardedCount());
-            assertEquals(0, strict.discardedCount());
-            assertEquals(0, strict.publishedCount());
+            assertEquals(1, StagedInput.of(plain).discarded());
+            assertEquals(0, StagedInput.of(strict).discarded());
+            assertEquals(0, StagedInput.of(strict).published());
         } finally {
             release.set(true);
             assertTrue(server.shutdown().complete());
         }
-        assertEquals(1, plain.discardedCount());
-        assertEquals(1, strict.publishedCount());
-        assertEquals(0, strict.discardedCount());
+        assertEquals(1, StagedInput.of(plain).discarded());
+        assertEquals(1, StagedInput.of(strict).published());
+        assertEquals(0, StagedInput.of(strict).discarded());
     }
 
     @Test
@@ -946,8 +947,8 @@ class CoHostedServiceGroupTest {
         server.registerWorkerService(EventFeedConfig.builder().instance(feed).name("web")
                 .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
         assertTrue(server.shutdown().complete());
-        assertEquals(1, feed.discardedCount());
-        assertFalse(feed.tryOffer("late"));
+        assertEquals(1, StagedInput.of(feed).discarded());
+        assertFalse(StagedInput.of(feed).tryOffer("late"));
         assertFalse(feed.closed);
         assertEquals(List.of("web-agent: web discarded 1 staged items"), server.lastShutdownReport().warnings());
     }
@@ -965,8 +966,8 @@ class CoHostedServiceGroupTest {
         group.registerServer(EventFeedConfig.builder().instance(feed).name("pending-input")
                 .agent("pending", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
         group.onClose();
-        assertFalse(feed.tryOffer("late"));
-        assertEquals(1, feed.discardedCount());
+        assertFalse(StagedInput.of(feed).tryOffer("late"));
+        assertEquals(1, StagedInput.of(feed).discarded());
         var warnings = new java.util.ArrayList<String>();
         group.collectCloseWarnings(warnings);
         assertEquals(List.of("pending: pending-input discarded 1 staged items"), warnings);
@@ -991,7 +992,7 @@ class CoHostedServiceGroupTest {
         feed.setName("web");
         group.registerServer(EventFeedConfig.builder().name("web").instance(feed)
                 .agent("sources", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
-        feed.bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
         feed.initPublisher();
         feed.start();
         feed.startComplete();
@@ -999,7 +1000,7 @@ class CoHostedServiceGroupTest {
         feed.offer("next");
         assertEquals(1, feed.doWork());
         group.onClose();
-        assertEquals(1, feed.discardedCount());
+        assertEquals(1, StagedInput.of(feed).discarded());
     }
 
     @Test
@@ -1027,7 +1028,7 @@ class CoHostedServiceGroupTest {
             assertThrows(IllegalStateException.class, () -> server.removeService("web"));
             assertEquals(0, web.stops.get());
             web.offer("still active");
-            await(() -> web.publishedCount() == 1, "original owner");
+            await(() -> StagedInput.of(web).published() == 1, "original owner");
         } finally {
             assertTrue(server.shutdown().complete());
         }
@@ -1045,7 +1046,7 @@ class CoHostedServiceGroupTest {
                     .agent("sources", new SleepingMillisIdleStrategy(1)).build());
         }
         assertThrows(IllegalStateException.class, () -> MongooseServer.bootServer(config.build(), rec -> {}));
-        assertEquals(1, first.discardedCount());
+        assertEquals(1, StagedInput.of(first).discarded());
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1071,9 +1072,9 @@ class CoHostedServiceGroupTest {
                     .agent("sources", new SleepingMillisIdleStrategy(1)).build());
         }
         assertThrows(Exception.class, () -> MongooseServer.bootServer(cfg.build(), rec -> { }));
-        assertEquals(0, sibling.publishedCount());
-        assertEquals(1, sibling.discardedCount());
-        assertEquals(1, failed.discardedCount());
+        assertEquals(0, StagedInput.of(sibling).published());
+        assertEquals(1, StagedInput.of(sibling).discarded());
+        assertEquals(1, StagedInput.of(failed).discarded());
     }
 
     @Test

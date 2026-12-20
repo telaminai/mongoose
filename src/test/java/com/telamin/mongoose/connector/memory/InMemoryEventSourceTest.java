@@ -20,6 +20,17 @@ import java.util.stream.Collectors;
 
 class InMemoryEventSourceTest {
     @Test
+    void sharedPublisherCannotBeReboundToAnotherFeed() {
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var source = new InMemoryEventSource<>();
+        var publisher = flow.registerEventSource("shared", source);
+        flow.bindSharedOwner(source);
+        assertThrows(IllegalStateException.class,
+                () -> flow.registerEventSource("shared", new InMemoryEventSource<>()));
+        assertSame(publisher, flow.registerEventSource("shared", source));
+    }
+
+    @Test
     void aSharedPipeAcceptsFromTwoOtherThreadsAndPublishesOnOwner() throws Exception {
         var pipe = com.telamin.mongoose.connector.memory.HandlerPipe.<String>of("pipe");
         var source = pipe.getSource();
@@ -28,7 +39,7 @@ class InMemoryEventSourceTest {
         var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
         source.setOutput(output);
         output.addTargetQueue(queue, "out");
-        source.bindSharedOwner(Thread.currentThread());
+        StagedInput.of(source).bindSharedOwner(Thread.currentThread());
         source.start();
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
@@ -54,13 +65,13 @@ class InMemoryEventSourceTest {
             source.setName(name);
             var publisher = flow.registerEventSource(name, source);
             flow.bindSharedOwner(source);
-            source.bindSharedOwner(Thread.currentThread());
+            StagedInput.of(source).bindSharedOwner(Thread.currentThread());
             source.setOutput(publisher);
             publisher.addTargetQueue(queue, "shared");
             source.start();
             for (int i = 0; i < 64; i++) source.offer(i);
             source.doWork();
-            assertTrue(source.inputDrained());
+            assertTrue(StagedInput.of(source).empty());
             dropped += publisher.droppedCount();
         }
         assertEquals(32, queue.size());
@@ -80,10 +91,10 @@ class InMemoryEventSourceTest {
         source.startComplete();
         for (int i = 0; i < 129; i++) source.offer(i);
 
-        source.bindSharedOwner(Thread.currentThread());
+        StagedInput.of(source).bindSharedOwner(Thread.currentThread());
         // One shared thread: no reader can drain the queue until the feed yields.
         int received = 0;
-        com.telamin.mongoose.control.AgentThreads.enterProcessor(this);
+        com.telamin.mongoose.control.AgentThreads.enter(this);
         try {
             for (int n; (n = source.doWork()) != 0; ) {
                 Assertions.assertTrue(n > 0 && n <= queue.capacity(), "one turn must be bounded: " + n);
@@ -106,7 +117,7 @@ class InMemoryEventSourceTest {
         source.start();
         source.startComplete();
         for (int i = 0; i < 129; i++) source.offer(i);
-        com.telamin.mongoose.control.AgentThreads.enterProcessor(this);
+        com.telamin.mongoose.control.AgentThreads.enter(this);
         try {
             Assertions.assertEquals(129, source.doWork());
             Assertions.assertEquals(129, queue.size());

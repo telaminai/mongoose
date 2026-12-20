@@ -22,172 +22,6 @@ class OrdinarySourceShutdownTest {
         public String roleName() { return "worker"; }
     }
 
-    static class Feed extends InMemoryEventSource<Object> {
-        final AtomicInteger stops = new AtomicInteger(), teardowns = new AtomicInteger();
-        @Override public void stop() { stops.incrementAndGet(); }
-        @Override public void tearDown() { teardowns.incrementAndGet(); }
-        void connect(org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object> queue) {
-            output.addTargetQueue(queue, "reader");
-        }
-    }
-
-    @Test
-    void removedOrdinaryFeedNameCanBeReused() {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var original = new Feed();
-        var replacement = new Feed();
-        var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
-        try {
-            server.registerEventSource("replaceable", original);
-            original.connect(queue);
-            original.start();
-            original.publishNow("original");
-            assertEquals("original", queue.poll());
-            server.removeService("replaceable");
-            server.registerEventSource("replaceable", replacement);
-            replacement.start();
-            replacement.publishNow("replacement");
-            assertEquals("replacement", queue.poll());
-        } finally {
-            assertTrue(server.shutdown().complete());
-            assertTrue(server.shutdown().complete());
-        }
-        for (var feed : java.util.List.of(original, replacement)) {
-            assertEquals(1, feed.stops.get());
-            assertEquals(1, feed.teardowns.get());
-        }
-    }
-
-    @Test
-    void replacementRefusedUntilStopReturns() throws Exception {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var stopping = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
-        var original = new Feed() {
-            @Override public void stop() {
-                super.stop();
-                stopping.countDown();
-                try { release.await(); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            }
-        };
-        try {
-            server.registerEventSource("busy", original);
-            var removal = java.util.concurrent.CompletableFuture.runAsync(() -> server.removeService("busy"));
-            try {
-                assertTrue(stopping.await(3, TimeUnit.SECONDS));
-                assertThrows(com.telamin.mongoose.exception.ServiceRegistrationException.class,
-                        () -> server.registerEventSource("busy", new Feed()));
-            } finally {
-                release.countDown();
-                removal.get(3, TimeUnit.SECONDS);
-            }
-            server.registerEventSource("busy", new Feed());
-        } finally {
-            assertTrue(server.shutdown().complete());
-        }
-        assertEquals(1, original.stops.get());
-        assertEquals(1, original.teardowns.get());
-    }
-
-    @Test
-    void failedStopDoesNotReleasePublisherForReuse() {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var broken = new Feed() {
-            @Override public void stop() { super.stop(); throw new IllegalStateException("still running"); }
-        };
-        server.registerEventSource("broken", broken);
-        try {
-            assertThrows(IllegalStateException.class, () -> server.removeService("broken"));
-            assertThrows(com.telamin.mongoose.exception.ServiceRegistrationException.class,
-                    () -> server.registerEventSource("broken", new Feed()));
-        } finally {
-            assertFalse(server.shutdown().complete());
-        }
-        assertEquals(1, broken.stops.get());
-        assertEquals(1, broken.teardowns.get());
-    }
-
-    @Test
-    void removedFeedWithoutReplacementStopsOnlyOnce() {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var feed = new Feed();
-        server.registerEventSource("gone", feed);
-        server.removeService("gone");
-        assertTrue(server.shutdown().complete());
-        assertEquals(1, feed.stops.get());
-        assertEquals(1, feed.teardowns.get());
-    }
-
-    @Test
-    void supersededRegistrationCannotOverwriteItsReplacement() {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var stopped = new AtomicInteger();
-        var fresh = new InMemoryEventSource<>() {
-            @Override public void stop() { stopped.incrementAndGet(); }
-        };
-        var stale = new InMemoryEventSource<>() {
-            @Override public void setEventFlowManager(com.telamin.mongoose.dispatch.EventFlowManager flow, String name) {
-                server.removeService(name);
-                server.registerEventSource(name, fresh);
-                super.setEventFlowManager(flow, name);
-            }
-        };
-        try {
-            assertThrows(IllegalStateException.class, () -> server.registerEventSource("race", stale));
-            assertSame(fresh, server.registeredServices().get("race").instance());
-        } finally {
-            assertTrue(server.shutdown().complete());
-        }
-        assertEquals(1, stopped.get());
-    }
-
-    @Test
-    void supersededPublisherCallbackCannotReconfigureReplacement() {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        var mapped = new AtomicInteger();
-        var fresh = new InMemoryEventSource<>();
-        fresh.setDataMapper(value -> { mapped.incrementAndGet(); return value; });
-        var stale = new InMemoryEventSource<>() {
-            @Override public void setEventToQueuePublisher(com.telamin.mongoose.dispatch.EventToQueuePublisher<Object> p) {
-                server.removeService("race");
-                server.registerEventSource("race", fresh);
-            }
-        };
-        try {
-            assertThrows(IllegalStateException.class, () -> server.registerEventSource("race", stale));
-            fresh.start();
-            fresh.publishNow("item");
-            assertEquals(1, mapped.get());
-        } finally {
-            assertTrue(server.shutdown().complete());
-        }
-    }
-
-    @Test
-    void replacementDoesNotOrphanFailedAgentLifecycle() throws Exception {
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
-        class Source extends InMemoryEventSource<Object> {
-            int stops, teardowns;
-            @Override public void stop() { stops++; }
-            @Override public void tearDown() { teardowns++; }
-        }
-        var old = new Source();
-        var fresh = new Source();
-        try {
-            var service = new com.telamin.fluxtion.runtime.service.Service<>(old, "failed");
-            server.registerAgentService(service);
-            server.agentServiceFailed(service);
-            server.registerEventSource("failed", fresh);
-        } finally {
-            assertTrue(server.shutdown().complete());
-        }
-        for (var source : java.util.List.of(old, fresh)) {
-            assertEquals(1, source.stops);
-            assertEquals(1, source.teardowns);
-        }
-    }
-
     public static class Dependency extends Worker { }
 
     public static class Dependent extends Worker {
@@ -348,5 +182,55 @@ class OrdinarySourceShutdownTest {
         }
         assertEquals(1, stops.get());
         assertEquals(1, closes.get());
+    }
+
+    public static class Broken implements com.telamin.fluxtion.runtime.lifecycle.Lifecycle {
+        final AtomicInteger stops = new AtomicInteger();
+        public void init() { }
+        public void start() { }
+        public void stop() { stops.incrementAndGet(); }
+        public void tearDown() { }
+    }
+
+    public static class Client {
+        Broken sibling;
+        @com.telamin.fluxtion.runtime.annotations.runtime.ServiceRegistered
+        public void inject(Broken sibling) { this.sibling = sibling; }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(MongooseServerConfig.FatalErrorPolicy.class)
+    void agronaReportsFailedStartAndKeepsInjectedServiceAlive(MongooseServerConfig.FatalErrorPolicy policy)
+            throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var errors = new AtomicInteger();
+        var exits = new java.util.concurrent.CopyOnWriteArrayList<Integer>();
+        var handler = new GlobalErrorHandler(policy, exits::add);
+        server.setDefaultErrorHandler(failure -> {
+            errors.incrementAndGet();
+            handler.onError(failure);
+        });
+        var observed = new java.util.concurrent.CompletableFuture<Integer>();
+        var broken = new Broken();
+        var client = new Client();
+        var idle = new SleepingMillisIdleStrategy(1);
+        server.registerWorkerService(new ServiceAgent<>("workers", idle,
+                new com.telamin.fluxtion.runtime.service.Service<>(broken, Broken.class, "broken"), new Worker() {
+            public void onStart() { throw new IllegalStateException("delegate failed"); }
+        }));
+        server.registerWorkerService(new ServiceAgent<>("workers", idle,
+                new com.telamin.fluxtion.runtime.service.Service<>(client, Client.class, "client"), new Worker() {
+            public int doWork() { observed.complete(client.sibling.stops.get()); return 0; }
+        }));
+        try {
+            server.start();
+            assertEquals(0, observed.get(3, TimeUnit.SECONDS));
+            assertEquals(1, errors.get());
+            assertEquals(policy == MongooseServerConfig.FatalErrorPolicy.EXIT_PROCESS
+                    ? java.util.List.of(-1) : java.util.List.of(), exits);
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, broken.stops.get());
     }
 }
