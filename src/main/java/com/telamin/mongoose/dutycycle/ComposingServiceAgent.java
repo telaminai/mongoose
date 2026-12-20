@@ -459,29 +459,46 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return runDelegates();
     }
 
+    private void prepare(ServiceAgent<?> service) {
+        var exported = service.exportedService();
+        exported.init();
+        serviceRegistry.init();
+        serviceRegistry.nodeRegistered(exported.instance(), exported.serviceName());
+        serviceRegistry.registerService(schedulerService);
+        mongooseServer.servicesRegistered().forEach(serviceRegistry::registerService);
+        var injection = new java.util.ArrayList<>(mongooseServer.servicesRegistered());
+        injection.add(schedulerService);
+        ServiceInjector.inject(exported.instance(), injection);
+        mongooseServer.registerAgentService(exported);
+        Object instance = exported.instance();
+        if (coHostedBy != null) {
+            eventFlowManager.bindSharedOwner(instance);
+            if (instance instanceof InMemoryEventSource<?> memory) memory.bindSharedOwner(agentThread);
+        }
+        exported.start();
+        if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
+    }
+
     private void checkForAdded() {
+        // Own-thread groups historically registered the whole batch before the first
+        // delegate's onStart. In particular later siblings may inject earlier workers.
+        var ready = new java.util.ArrayDeque<ServiceAgent<?>>();
         while (!stopping && !startCancelled) {
             ServiceAgent<?> service = toStartList.poll();
+            boolean prepared = service == null;
+            if (prepared) service = ready.poll();
             if (service == null) break;
             var exported = service.exportedService();
             boolean startingDelegate = false;
             try {
-                exported.init();
-                serviceRegistry.init();
-                serviceRegistry.nodeRegistered(exported.instance(), exported.serviceName());
-                serviceRegistry.registerService(schedulerService);
-                mongooseServer.servicesRegistered().forEach(serviceRegistry::registerService);
-                var injection = new java.util.ArrayList<>(mongooseServer.servicesRegistered());
-                injection.add(schedulerService);
-                ServiceInjector.inject(exported.instance(), injection);
-                mongooseServer.registerAgentService(exported);
-                Object instance = exported.instance();
-                if (coHostedBy != null) {
-                    eventFlowManager.bindSharedOwner(instance);
-                    if (instance instanceof InMemoryEventSource<?> memory) memory.bindSharedOwner(agentThread);
+                if (!prepared) {
+                    prepare(service);
+                    if (coHostedBy == null) {
+                        ready.add(service);
+                        continue;
+                    }
                 }
-                exported.start();
-                if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
+                Object instance = exported.instance();
                 startingDelegate = true;
                 service.delegate().onStart();
                 startingDelegate = false;

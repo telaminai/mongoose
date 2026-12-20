@@ -188,6 +188,31 @@ class OrdinarySourceShutdownTest {
         }
     }
 
+    public static class Dependency extends Worker { }
+
+    public static class Dependent extends Worker {
+        Dependency sibling;
+        final java.util.concurrent.CompletableFuture<Boolean> injected = new java.util.concurrent.CompletableFuture<>();
+        @com.telamin.fluxtion.runtime.annotations.runtime.ServiceRegistered
+        public void bind(Dependency dependency) { sibling = dependency; }
+        @Override public void onStart() { injected.complete(sibling != null); }
+    }
+
+    @Test
+    void ordinaryDelegateSeesLaterSiblingBeforeStart() throws Exception {
+        var first = new Dependent();
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder()
+                .addService(ServiceConfig.builder().service(first).name("dependent")
+                        .agent("workers", new SleepingMillisIdleStrategy(1)).build())
+                .addService(ServiceConfig.builder().service(new Dependency()).name("dependency")
+                        .agent("workers", new SleepingMillisIdleStrategy(1)).build()).build(), rec -> { });
+        try {
+            assertTrue(first.injected.get(3, TimeUnit.SECONDS));
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
     @Test
     void ordinaryDelegateStartFailureDoesNotTakeDownSibling() throws Exception {
         var started = new CountDownLatch(1);
