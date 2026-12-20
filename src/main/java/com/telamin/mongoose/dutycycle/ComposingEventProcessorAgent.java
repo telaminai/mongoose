@@ -586,7 +586,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             // handler also throws, so even the earliest startup failure must remain visible to the death checker.
             agentThread = Thread.currentThread();
             control.starting(agentThread);
-            com.telamin.mongoose.control.AgentThreads.enter(mongooseServer != null ? mongooseServer : this);
+            com.telamin.mongoose.control.AgentThreads.enterProcessor(mongooseServer != null ? mongooseServer : this);
             // Best-effort core pinning if configured for this agent group (guard for null during unit tests)
             if (mongooseServer != null) {
                 Integer coreId = mongooseServer.resolveCoreIdForAgentName(roleName());

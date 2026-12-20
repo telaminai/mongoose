@@ -30,9 +30,14 @@ class InMemoryEventSourceTest {
 
         // One shared thread: no reader can drain the queue until the feed yields.
         int received = 0;
-        for (int n; (n = source.doWork()) != 0; ) {
-            Assertions.assertTrue(n > 0 && n <= queue.capacity(), "one turn must be bounded: " + n);
-            for (int i = 0; i < n; i++) Assertions.assertEquals(received++, queue.poll());
+        com.telamin.mongoose.control.AgentThreads.enterProcessor(this);
+        try {
+            for (int n; (n = source.doWork()) != 0; ) {
+                Assertions.assertTrue(n > 0 && n <= queue.capacity(), "one turn must be bounded: " + n);
+                for (int i = 0; i < n; i++) Assertions.assertEquals(received++, queue.poll());
+            }
+        } finally {
+            com.telamin.mongoose.control.AgentThreads.exit();
         }
         Assertions.assertEquals(129, received);
         Assertions.assertEquals(0, publisher.droppedCount());

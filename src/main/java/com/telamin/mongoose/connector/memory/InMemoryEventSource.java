@@ -140,7 +140,9 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     public int doWork() throws Exception {
         int count = 0;
         T item;
-        while (count < MAX_PER_TURN && (item = pending.poll()) != null) {
+        // Standalone and manually pumped sources retain the drain-to-empty contract.
+        int limit = com.telamin.mongoose.control.AgentThreads.isProcessorThread() ? MAX_PER_TURN : Integer.MAX_VALUE;
+        while (count < limit && (item = pending.poll()) != null) {
             try {
                 if (publishToQueue) {
                     output.publish(item);
