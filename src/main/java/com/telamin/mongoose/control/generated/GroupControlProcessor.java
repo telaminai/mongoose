@@ -40,10 +40,13 @@ import com.telamin.mongoose.control.event.AuditStopIntent;
 import com.telamin.mongoose.control.event.BroadcastIntent;
 import com.telamin.mongoose.control.event.CaptureCompletion;
 import com.telamin.mongoose.control.event.CloseIntent;
+import com.telamin.mongoose.control.event.CoHostFailedIntent;
+import com.telamin.mongoose.control.event.CoHostIntent;
 import com.telamin.mongoose.control.event.EffectResult;
 import com.telamin.mongoose.control.event.RunIntent;
 import com.telamin.mongoose.control.event.StopIntent;
 import com.telamin.mongoose.control.node.CaptureRules;
+import com.telamin.mongoose.control.node.CoHostRules;
 import com.telamin.mongoose.control.node.ControlInputs;
 import com.telamin.mongoose.control.node.ControlState;
 import com.telamin.mongoose.control.node.EffectOutcomes;
@@ -60,7 +63,7 @@ import java.util.function.Consumer;
  *
  * <pre>
  * generation time           : Not available
- * api version               : 1.1.3
+ * api version               : 1.1.4
  * analyser version          : 1.0.80
  * target generator version  : 1.0.80
  * </pre>
@@ -76,6 +79,8 @@ import java.util.function.Consumer;
  *   <li>com.telamin.mongoose.control.event.BroadcastIntent
  *   <li>com.telamin.mongoose.control.event.CaptureCompletion
  *   <li>com.telamin.mongoose.control.event.CloseIntent
+ *   <li>com.telamin.mongoose.control.event.CoHostFailedIntent
+ *   <li>com.telamin.mongoose.control.event.CoHostIntent
  *   <li>com.telamin.mongoose.control.event.EffectResult
  *   <li>com.telamin.mongoose.control.event.RunIntent
  *   <li>com.telamin.mongoose.control.event.StopIntent
@@ -116,6 +121,9 @@ public class GroupControlProcessor
   public final transient LifecycleRules lifecycleRules =
       new com.telamin.mongoose.control.node.LifecycleRules(
           controlInputs, effectOutcomes, controlState, effectQueue, captureRules);;
+  public final transient CoHostRules coHostRules =
+      new com.telamin.mongoose.control.node.CoHostRules(
+          controlInputs, effectOutcomes, controlState, effectQueue, lifecycleRules);;
   public final transient ServiceRegistryNode serviceRegistry = new ServiceRegistryNode();
   public final transient ServiceRules serviceRules =
       new com.telamin.mongoose.control.node.ServiceRules(
@@ -130,13 +138,14 @@ public class GroupControlProcessor
   //Measured saving on a 3-event-type graph: 0.098ns of a 5.61ns event on a JIT; nothing on native+PGO.
   private boolean callbacksPending = false;
   private final transient IdentityHashMap<Object, BooleanSupplier> dirtyFlagSupplierMap =
-      new IdentityHashMap<>(3);
+      new IdentityHashMap<>(4);
   private final transient IdentityHashMap<Object, Consumer<Boolean>> dirtyFlagUpdateMap =
-      new IdentityHashMap<>(3);
+      new IdentityHashMap<>(4);
 
   private boolean isDirty_captureRules = false;
   private boolean isDirty_controlInputs = false;
   private boolean isDirty_effectOutcomes = false;
+  private boolean isDirty_lifecycleRules = false;
 
   //Filter constants
 
@@ -159,6 +168,12 @@ public class GroupControlProcessor
             new ProcessorDescriptor.Input(
                 "CloseIntent", "com.telamin.mongoose.control.event.CloseIntent", false),
             new ProcessorDescriptor.Input(
+                "CoHostFailedIntent",
+                "com.telamin.mongoose.control.event.CoHostFailedIntent",
+                false),
+            new ProcessorDescriptor.Input(
+                "CoHostIntent", "com.telamin.mongoose.control.event.CoHostIntent", false),
+            new ProcessorDescriptor.Input(
                 "EffectResult", "com.telamin.mongoose.control.event.EffectResult", false),
             new ProcessorDescriptor.Input(
                 "RunIntent", "com.telamin.mongoose.control.event.RunIntent", false),
@@ -175,7 +190,7 @@ public class GroupControlProcessor
           new DescriptorSupport.Meta(
               null,
               "1.0.80",
-              "b954fa5595eb09cdce40daf8f7572c566b4e95b28ca88bfd41753f06f2de5343",
+              "9814b79885d6d00ddcf3487b93592832e74656b06bfdbed1c093e9a6d9ba1b8a",
               null));
 
   @Override
@@ -378,6 +393,12 @@ public class GroupControlProcessor
     } else if (event instanceof CloseIntent) {
       CloseIntent typedEvent = (CloseIntent) event;
       handleEvent(typedEvent);
+    } else if (event instanceof CoHostFailedIntent) {
+      CoHostFailedIntent typedEvent = (CoHostFailedIntent) event;
+      handleEvent(typedEvent);
+    } else if (event instanceof CoHostIntent) {
+      CoHostIntent typedEvent = (CoHostIntent) event;
+      handleEvent(typedEvent);
     } else if (event instanceof EffectResult) {
       EffectResult typedEvent = (EffectResult) event;
       handleEvent(typedEvent);
@@ -433,6 +454,16 @@ public class GroupControlProcessor
   }
 
   @OnEventHandler(failBuildIfMissingBooleanReturn = false)
+  public void onEvent(CoHostFailedIntent event) {
+    processEvent(event);
+  }
+
+  @OnEventHandler(failBuildIfMissingBooleanReturn = false)
+  public void onEvent(CoHostIntent event) {
+    processEvent(event);
+  }
+
+  @OnEventHandler(failBuildIfMissingBooleanReturn = false)
   public void onEvent(EffectResult event) {
     processEvent(event);
   }
@@ -470,7 +501,7 @@ public class GroupControlProcessor
     auditInvocation(controlInputs, "controlInputs", "onAdd", "OnEventHandler", typedEvent);
     isDirty_controlInputs = controlInputs.onAdd(typedEvent);
     auditInvocation(lifecycleRules, "lifecycleRules", "onAdd", "OnEventHandler", typedEvent);
-    lifecycleRules.onAdd(typedEvent);
+    isDirty_lifecycleRules = lifecycleRules.onAdd(typedEvent);
     afterEvent();
   }
 
@@ -522,7 +553,29 @@ public class GroupControlProcessor
     auditInvocation(controlInputs, "controlInputs", "onClose", "OnEventHandler", typedEvent);
     isDirty_controlInputs = controlInputs.onClose(typedEvent);
     auditInvocation(lifecycleRules, "lifecycleRules", "onClose", "OnEventHandler", typedEvent);
-    lifecycleRules.onClose(typedEvent);
+    isDirty_lifecycleRules = lifecycleRules.onClose(typedEvent);
+    auditInvocation(coHostRules, "coHostRules", "onClose", "OnEventHandler", typedEvent);
+    coHostRules.onClose(typedEvent);
+    afterEvent();
+  }
+
+  public void handleEvent(CoHostFailedIntent typedEvent) {
+    auditEvent(typedEvent);
+    //Default, no filter methods
+    auditInvocation(controlInputs, "controlInputs", "onCoHostFailed", "OnEventHandler", typedEvent);
+    isDirty_controlInputs = controlInputs.onCoHostFailed(typedEvent);
+    auditInvocation(coHostRules, "coHostRules", "onCoHostFailed", "OnEventHandler", typedEvent);
+    coHostRules.onCoHostFailed(typedEvent);
+    afterEvent();
+  }
+
+  public void handleEvent(CoHostIntent typedEvent) {
+    auditEvent(typedEvent);
+    //Default, no filter methods
+    auditInvocation(controlInputs, "controlInputs", "onCoHost", "OnEventHandler", typedEvent);
+    isDirty_controlInputs = controlInputs.onCoHost(typedEvent);
+    auditInvocation(coHostRules, "coHostRules", "onCoHost", "OnEventHandler", typedEvent);
+    coHostRules.onCoHost(typedEvent);
     afterEvent();
   }
 
@@ -534,7 +587,9 @@ public class GroupControlProcessor
     auditInvocation(captureRules, "captureRules", "onResult", "OnEventHandler", typedEvent);
     isDirty_captureRules = captureRules.onResult(typedEvent);
     auditInvocation(lifecycleRules, "lifecycleRules", "onResult", "OnEventHandler", typedEvent);
-    lifecycleRules.onResult(typedEvent);
+    isDirty_lifecycleRules = lifecycleRules.onResult(typedEvent);
+    auditInvocation(coHostRules, "coHostRules", "onResult", "OnEventHandler", typedEvent);
+    coHostRules.onResult(typedEvent);
     auditInvocation(serviceRules, "serviceRules", "onResult", "OnEventHandler", typedEvent);
     serviceRules.onResult(typedEvent);
     afterEvent();
@@ -556,7 +611,7 @@ public class GroupControlProcessor
     auditInvocation(controlInputs, "controlInputs", "onStop", "OnEventHandler", typedEvent);
     isDirty_controlInputs = controlInputs.onStop(typedEvent);
     auditInvocation(lifecycleRules, "lifecycleRules", "onStop", "OnEventHandler", typedEvent);
-    lifecycleRules.onStop(typedEvent);
+    isDirty_lifecycleRules = lifecycleRules.onStop(typedEvent);
     afterEvent();
   }
   //EVENT DISPATCH - END
@@ -620,7 +675,7 @@ public class GroupControlProcessor
         auditInvocation(controlInputs, "controlInputs", "onAdd", "OnEventHandler", typedEvent);
         isDirty_controlInputs = controlInputs.onAdd(typedEvent);
         auditInvocation(lifecycleRules, "lifecycleRules", "onAdd", "OnEventHandler", typedEvent);
-        lifecycleRules.onAdd(typedEvent);
+        isDirty_lifecycleRules = lifecycleRules.onAdd(typedEvent);
       } else if (event instanceof AuditStartIntent) {
         AuditStartIntent typedEvent = (AuditStartIntent) event;
         auditEvent(typedEvent);
@@ -662,7 +717,24 @@ public class GroupControlProcessor
         auditInvocation(controlInputs, "controlInputs", "onClose", "OnEventHandler", typedEvent);
         isDirty_controlInputs = controlInputs.onClose(typedEvent);
         auditInvocation(lifecycleRules, "lifecycleRules", "onClose", "OnEventHandler", typedEvent);
-        lifecycleRules.onClose(typedEvent);
+        isDirty_lifecycleRules = lifecycleRules.onClose(typedEvent);
+        auditInvocation(coHostRules, "coHostRules", "onClose", "OnEventHandler", typedEvent);
+        coHostRules.onClose(typedEvent);
+      } else if (event instanceof CoHostFailedIntent) {
+        CoHostFailedIntent typedEvent = (CoHostFailedIntent) event;
+        auditEvent(typedEvent);
+        auditInvocation(
+            controlInputs, "controlInputs", "onCoHostFailed", "OnEventHandler", typedEvent);
+        isDirty_controlInputs = controlInputs.onCoHostFailed(typedEvent);
+        auditInvocation(coHostRules, "coHostRules", "onCoHostFailed", "OnEventHandler", typedEvent);
+        coHostRules.onCoHostFailed(typedEvent);
+      } else if (event instanceof CoHostIntent) {
+        CoHostIntent typedEvent = (CoHostIntent) event;
+        auditEvent(typedEvent);
+        auditInvocation(controlInputs, "controlInputs", "onCoHost", "OnEventHandler", typedEvent);
+        isDirty_controlInputs = controlInputs.onCoHost(typedEvent);
+        auditInvocation(coHostRules, "coHostRules", "onCoHost", "OnEventHandler", typedEvent);
+        coHostRules.onCoHost(typedEvent);
       } else if (event instanceof EffectResult) {
         EffectResult typedEvent = (EffectResult) event;
         auditEvent(typedEvent);
@@ -671,7 +743,9 @@ public class GroupControlProcessor
         auditInvocation(captureRules, "captureRules", "onResult", "OnEventHandler", typedEvent);
         isDirty_captureRules = captureRules.onResult(typedEvent);
         auditInvocation(lifecycleRules, "lifecycleRules", "onResult", "OnEventHandler", typedEvent);
-        lifecycleRules.onResult(typedEvent);
+        isDirty_lifecycleRules = lifecycleRules.onResult(typedEvent);
+        auditInvocation(coHostRules, "coHostRules", "onResult", "OnEventHandler", typedEvent);
+        coHostRules.onResult(typedEvent);
         auditInvocation(serviceRules, "serviceRules", "onResult", "OnEventHandler", typedEvent);
         serviceRules.onResult(typedEvent);
       } else if (event instanceof RunIntent) {
@@ -687,7 +761,7 @@ public class GroupControlProcessor
         auditInvocation(controlInputs, "controlInputs", "onStop", "OnEventHandler", typedEvent);
         isDirty_controlInputs = controlInputs.onStop(typedEvent);
         auditInvocation(lifecycleRules, "lifecycleRules", "onStop", "OnEventHandler", typedEvent);
-        lifecycleRules.onStop(typedEvent);
+        isDirty_lifecycleRules = lifecycleRules.onStop(typedEvent);
       }
     } catch (Throwable t) {
       buffering = false;
@@ -729,6 +803,7 @@ public class GroupControlProcessor
     auditor.nodeRegistered(subscriptionManager, "subscriptionManager");
     auditor.nodeRegistered(context, "context");
     auditor.nodeRegistered(captureRules, "captureRules");
+    auditor.nodeRegistered(coHostRules, "coHostRules");
     auditor.nodeRegistered(controlInputs, "controlInputs");
     auditor.nodeRegistered(controlState, "controlState");
     auditor.nodeRegistered(effectOutcomes, "effectOutcomes");
@@ -824,6 +899,7 @@ public class GroupControlProcessor
     isDirty_captureRules = false;
     isDirty_controlInputs = false;
     isDirty_effectOutcomes = false;
+    isDirty_lifecycleRules = false;
   }
 
   /**
@@ -837,6 +913,7 @@ public class GroupControlProcessor
     isDirty_captureRules = false;
     isDirty_controlInputs = false;
     isDirty_effectOutcomes = false;
+    isDirty_lifecycleRules = false;
 
     try {
       clock.processingComplete();
@@ -893,6 +970,7 @@ public class GroupControlProcessor
       dirtyFlagSupplierMap.put(captureRules, () -> isDirty_captureRules);
       dirtyFlagSupplierMap.put(controlInputs, () -> isDirty_controlInputs);
       dirtyFlagSupplierMap.put(effectOutcomes, () -> isDirty_effectOutcomes);
+      dirtyFlagSupplierMap.put(lifecycleRules, () -> isDirty_lifecycleRules);
     }
     return dirtyFlagSupplierMap.getOrDefault(node, DataFlow.ALWAYS_FALSE);
   }
@@ -903,12 +981,17 @@ public class GroupControlProcessor
       dirtyFlagUpdateMap.put(captureRules, (b) -> isDirty_captureRules = b);
       dirtyFlagUpdateMap.put(controlInputs, (b) -> isDirty_controlInputs = b);
       dirtyFlagUpdateMap.put(effectOutcomes, (b) -> isDirty_effectOutcomes = b);
+      dirtyFlagUpdateMap.put(lifecycleRules, (b) -> isDirty_lifecycleRules = b);
     }
     dirtyFlagUpdateMap.get(node).accept(dirtyFlag);
   }
 
   private boolean guardCheck_captureRules() {
     return isDirty_controlInputs | isDirty_effectOutcomes;
+  }
+
+  private boolean guardCheck_coHostRules() {
+    return isDirty_controlInputs | isDirty_effectOutcomes | isDirty_lifecycleRules;
   }
 
   private boolean guardCheck_effectOutcomes() {
@@ -947,6 +1030,8 @@ public class GroupControlProcessor
         return (T) clock;
       case "captureRules":
         return (T) captureRules;
+      case "coHostRules":
+        return (T) coHostRules;
       case "controlInputs":
         return (T) controlInputs;
       case "controlState":
@@ -990,6 +1075,9 @@ public class GroupControlProcessor
     }
     if (node == captureRules) {
       return "captureRules";
+    }
+    if (node == coHostRules) {
+      return "coHostRules";
     }
     if (node == controlInputs) {
       return "controlInputs";

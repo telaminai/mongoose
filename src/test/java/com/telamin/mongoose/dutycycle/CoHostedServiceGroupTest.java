@@ -8,14 +8,19 @@ import com.telamin.mongoose.config.EventProcessorGroupConfig;
 import com.telamin.mongoose.config.MongooseServerConfig;
 import com.telamin.mongoose.config.ThreadConfig;
 import com.telamin.mongoose.connector.memory.InMemoryEventSource;
+import org.agrona.concurrent.AgentTerminationException;
 import org.agrona.concurrent.SleepingMillisIdleStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -26,7 +31,7 @@ class CoHostedServiceGroupTest {
     static final List<Thread> HANDLER_THREADS = new CopyOnWriteArrayList<>();
     static final List<Object> EVENTS = new CopyOnWriteArrayList<>();
 
-    /** Subscribes to both feeds and records each event and the thread that handled it. */
+    /** Subscribes to both feeds and records each test event and the thread that handled it. */
     public static final class Recorder extends ObjectEventHandlerNode {
         @Override public void start() {
             getContext().subscribeToNamedFeed("web");
@@ -41,18 +46,31 @@ class CoHostedServiceGroupTest {
         }
     }
 
-    /** An in-memory source that records the threads running its duty cycle and can be made to fail once. */
+    /** An in-memory source that records the threads running its duty cycle and can be made to fail. */
     static final class RecordingSource extends InMemoryEventSource<Object> {
         final Set<Thread> workThreads = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile boolean failNext;
+        volatile Throwable throwNext;
+        volatile boolean failStart;
+        volatile boolean closed;
+
+        @Override public void start() {
+            if (failStart) throw new IllegalStateException("injected co-hosted source start failure");
+            super.start();
+        }
 
         @Override public int doWork() throws Exception {
             workThreads.add(Thread.currentThread());
-            if (failNext) {
-                failNext = false;
-                throw new IllegalStateException("injected co-hosted source failure");
+            Throwable t = throwNext;
+            if (t != null) {
+                throwNext = null;
+                if (t instanceof Error e) throw e;
+                throw (RuntimeException) t;
             }
             return super.doWork();
+        }
+
+        @Override public void onClose() {
+            closed = true;
         }
     }
 
@@ -102,35 +120,59 @@ class CoHostedServiceGroupTest {
     void startFailsWhenTheCoHostingProcessorGroupDoesNotExist() {
         Throwable failed = assertThrows(Throwable.class,
                 () -> boot(new RecordingSource(), new InMemoryEventSource<>(), "no-such-group"));
-        StringBuilder chain = new StringBuilder();
-        for (Throwable t = failed; t != null; t = t.getCause()) chain.append(t.getMessage()).append(" | ");
-        assertTrue(chain.toString().contains("co-hosted") && chain.toString().contains("no-such-group"),
+        String chain = chain(failed);
+        assertTrue(chain.contains("co-hosted") && chain.contains("no-such-group"),
                 "names the co-hosting problem, never falls back silently: " + chain);
     }
 
     @Test
-    void aFailingCoHostedGroupIsDetachedAndTheProcessorGroupRunsOn() throws Exception {
+    void aCoHostedStartFailureAtBootFailsTheBoot() {
         RecordingSource web = new RecordingSource();
-        InMemoryEventSource<Object> other = new InMemoryEventSource<>();
-        MongooseServer server = boot(web, other, "pg");
+        web.failStart = true;
+        Throwable failed = assertThrows(Throwable.class, () -> boot(web, new InMemoryEventSource<>(), "pg"));
+        // as for a processor's failed boot start: the group's start fails, so the server's does (the cause is reported)
+        assertTrue(chain(failed).contains("[pg]"), "the boot fails, naming the processor group: " + chain(failed));
+    }
+
+    @Test
+    void anExceptionIsReportedAndTheCoHostedGroupRunsOn() throws Exception {
+        RecordingSource web = new RecordingSource();
+        MongooseServer server = boot(web, new InMemoryEventSource<>(), "pg");
         try {
             web.offer("before");
             await(() -> EVENTS.contains("before"), "co-hosted event handled");
-            web.failNext = true;
-            await(() -> !web.failNext, "the injected failure ran");
-            Thread.sleep(50);
-            web.offer("after-failure");
-            other.offer("other-after-failure");
-            await(() -> EVENTS.contains("other-after-failure"), "the processor group still handles other feeds");
-            Thread.sleep(200);
-            assertFalse(EVENTS.contains("after-failure"), "the detached source publishes nothing more: " + EVENTS);
+            web.throwNext = new IllegalStateException("transient co-hosted failure");
+            await(() -> web.throwNext == null, "the injected exception ran");
+            web.offer("after-exception");
+            await(() -> EVENTS.contains("after-exception"), "as on a thread of its own, an Exception does not end it");
+            assertFalse(web.closed, "not closed");
         } finally {
             server.stop();
         }
     }
 
     @Test
-    void stopEndsTheSharedThreadCleanly() throws Exception {
+    void aTerminatedCoHostedGroupIsDetachedAndClosedAndTheProcessorGroupRunsOn() throws Exception {
+        RecordingSource web = new RecordingSource();
+        InMemoryEventSource<Object> other = new InMemoryEventSource<>();
+        MongooseServer server = boot(web, other, "pg");
+        try {
+            web.offer("before");
+            await(() -> EVENTS.contains("before"), "co-hosted event handled");
+            web.throwNext = new AgentTerminationException("co-hosted source ends");
+            await(() -> web.closed, "the control processor detached and closed it");
+            web.offer("after-termination");
+            other.offer("other-after-termination");
+            await(() -> EVENTS.contains("other-after-termination"), "the processor group still handles other feeds");
+            Thread.sleep(100);
+            assertFalse(EVENTS.contains("after-termination"), "the detached source publishes nothing more: " + EVENTS);
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void stopClosesTheCoHostedGroupAndEndsTheSharedThread() throws Exception {
         RecordingSource web = new RecordingSource();
         MongooseServer server = boot(web, new InMemoryEventSource<>(), "pg");
         web.offer("x");
@@ -139,6 +181,43 @@ class CoHostedServiceGroupTest {
         server.stop();
         shared.join(5_000);
         assertFalse(shared.isAlive(), "the processor group's thread, which ran the co-hosted group, ended");
+        assertTrue(web.closed, "the co-hosted source was closed");
+    }
+
+    @Test
+    void aHostThreadKilledByAnErrorStillClosesItsCoHostedGroupAtStopWithoutWaitingOutTheRemoval() throws Exception {
+        RecordingSource web = new RecordingSource();
+        MongooseServer server = boot(web, new InMemoryEventSource<>(), "pg");
+        web.offer("x");
+        await(() -> EVENTS.contains("x"), "event handled");
+        Thread shared = HANDLER_THREADS.get(0);
+        web.throwNext = new StackOverflowError("injected VM error in the co-hosted group");
+        shared.join(5_000);
+        assertFalse(shared.isAlive(), "a VM error in the co-hosted group ends the shared thread");
+        long t0 = System.nanoTime();
+        server.stop();
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        assertTrue(web.closed, "closed by the dead group's cleanup");
+        assertTrue(ms < 3_000, "the stop did not wait for a dead thread to remove the source: " + ms + " ms");
+    }
+
+    /** The order is in the graph: on CloseIntent every processor release is requested before any co-host close. */
+    @Test
+    void generatedCloseDispatchReleasesProcessorsBeforeClosingCoHosts() throws Exception {
+        String src = Files.readString(Path.of(
+                "src/main/java/com/telamin/mongoose/control/generated/GroupControlProcessor.java")).replaceAll("\\s+", " ");
+        Matcher m = Pattern.compile("public void handleEvent\\(CloseIntent typedEvent\\) \\{(.*?)afterEvent\\(\\);").matcher(src);
+        assertTrue(m.find(), "CloseIntent dispatch not found");
+        String body = m.group(1);
+        int lifecycle = body.indexOf("lifecycleRules.onClose");
+        int coHost = body.indexOf("coHostRules.onClose");
+        assertTrue(lifecycle >= 0 && coHost > lifecycle, "lifecycleRules.onClose must precede coHostRules.onClose: " + body);
+    }
+
+    private static String chain(Throwable failed) {
+        StringBuilder chain = new StringBuilder();
+        for (Throwable t = failed; t != null; t = t.getCause()) chain.append(t.getMessage()).append(" | ");
+        return chain.toString();
     }
 
     private static void await(BooleanSupplier condition, String what) throws Exception {

@@ -145,8 +145,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         this.onTerminated = action;
     }
 
-    /** Package access: a co-hosting processor group reports the end of this group's work when it detaches it. */
-    void terminated() {
+    /** Mark this group ended: its services read down at once. Idempotent. */
+    public void terminated() {
         Runnable action = onTerminated;
         onTerminated = null;
         if (action == null) return;

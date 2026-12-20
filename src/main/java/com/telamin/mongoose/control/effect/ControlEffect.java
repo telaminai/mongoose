@@ -12,7 +12,8 @@ package com.telamin.mongoose.control.effect;
 public sealed interface ControlEffect permits ControlEffect.BuildAndStart, ControlEffect.Release,
         ControlEffect.ReleaseName, ControlEffect.CancelRegistration, ControlEffect.DeliverService, ControlEffect.RunTask,
         ControlEffect.Reply, ControlEffect.FailBoot, ControlEffect.ReportFailure, ControlEffect.OpenCapture,
-        ControlEffect.InstallCapture, ControlEffect.UninstallCapture, ControlEffect.CloseCapture {
+        ControlEffect.InstallCapture, ControlEffect.UninstallCapture, ControlEffect.CloseCapture, ControlEffect.StartCoHost,
+        ControlEffect.CloseCoHost {
 
     String opId();
 
@@ -44,6 +45,18 @@ public sealed interface ControlEffect permits ControlEffect.BuildAndStart, Contr
                           boolean register) implements ControlEffect { }
 
     record RunTask(String opId, long requestId, long generation, String name) implements ControlEffect { }
+
+    /** Start co-hosted service agent group {@code name} on this group's thread; the group is the request's payload. */
+    record StartCoHost(String opId, long requestId, long generation, String name) implements ControlEffect { }
+
+    /**
+     * Close co-hosted service agent group {@code name}.
+     *
+     * @param started its onStart ran on this thread (else it is the request's payload, refused before it started)
+     * @param failure why it is closed abnormally (its services read down at once), or null for an ordinary close
+     */
+    record CloseCoHost(String opId, long requestId, long generation, String name, boolean started, String failure)
+            implements ControlEffect { }
 
     /** A boot processor failed to start under the fail-fast policy: the group's start fails once its boot drain ends. */
     record FailBoot(String opId, long requestId, long generation, String name, String reason) implements ControlEffect { }

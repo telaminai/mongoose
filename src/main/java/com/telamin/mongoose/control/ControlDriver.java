@@ -238,6 +238,7 @@ public final class ControlDriver {
             case RUN -> "agent hand-off";
             case CLOSE -> "close";
             case CAPTURE -> "audit capture";
+            case CO_HOST -> "co-host";
         };
     }
 
@@ -377,6 +378,25 @@ public final class ControlDriver {
             if (System.nanoTime() - start > budgetNanos) break;
         }
         return work;
+    }
+
+    /**
+     * Send a request from the group's own thread and apply it at once, between drains: a fact the agent observed itself
+     * (a co-hosted group ended) is decided in the same duty cycle. Answered NOT_RUNNING once the group has ended.
+     */
+    public ControlRequest applyNow(ControlRequest request) {
+        if (Thread.currentThread() != agentThread) {
+            throw new IllegalStateException("group " + group + ": applyNow is for the group's own thread");
+        }
+        if (request.requestId() < 0) request.assignId(requestIds.incrementAndGet());
+        request.markRepliesWith(this::marked);
+        outstanding.add(request);
+        if (ended()) {
+            refuseTerminal(request);
+            return request;
+        }
+        apply(request);
+        return request;
     }
 
     /** Apply one request now: claim it, dispatch its intent, settle its effects. */

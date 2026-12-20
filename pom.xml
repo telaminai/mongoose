@@ -350,6 +350,14 @@
         <profile>
             <id>regen</id>
             <dependencies>
+                <!-- the main build declares this API test-scoped, which mediates the builder's own copy to test:
+                     the generator needs it on the compile classpath -->
+                <dependency>
+                    <groupId>com.telamin.fluxtion</groupId>
+                    <artifactId>fluxtion-builder-api</artifactId>
+                    <version>${fluxtion.version}</version>
+                    <scope>provided</scope>
+                </dependency>
                 <dependency>
                     <groupId>com.telamin.fluxtion</groupId>
                     <artifactId>fluxtion-builder</artifactId>

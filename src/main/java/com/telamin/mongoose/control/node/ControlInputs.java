@@ -12,6 +12,8 @@ import com.telamin.mongoose.control.event.AuditStopIntent;
 import com.telamin.mongoose.control.event.CaptureCompletion;
 import com.telamin.mongoose.control.event.BroadcastIntent;
 import com.telamin.mongoose.control.event.CloseIntent;
+import com.telamin.mongoose.control.event.CoHostFailedIntent;
+import com.telamin.mongoose.control.event.CoHostIntent;
 import com.telamin.mongoose.control.event.RunIntent;
 import com.telamin.mongoose.control.event.StopIntent;
 
@@ -85,6 +87,22 @@ public class ControlInputs extends EventLogNode {
                         && completion.kind() != CaptureCompletion.Kind.CLOSE_FAILED,
                 "reason", completion.reason(),
                 "cleanup", state.chain(completion.requestId()) == null ? Boolean.TRUE : null);
+        return true;
+    }
+
+    @OnEventHandler
+    public boolean onCoHost(CoHostIntent intent) {
+        state.beginInput(intent.requestId());
+        ControlAudit.record(auditLog, state, "Input", "fact", "CoHost", "name", intent.name(), "boot", intent.boot(),
+                "failFast", intent.failFast());
+        return true;
+    }
+
+    @OnEventHandler
+    public boolean onCoHostFailed(CoHostFailedIntent intent) {
+        state.beginInput(intent.requestId());
+        ControlAudit.record(auditLog, state, "Input", "fact", "CoHostFailed", "name", intent.name(),
+                "reason", intent.reason());
         return true;
     }
 
