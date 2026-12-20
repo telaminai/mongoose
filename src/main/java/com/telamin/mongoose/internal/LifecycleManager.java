@@ -420,7 +420,15 @@ public final class LifecycleManager {
 
         // 4. close processor groups, each from a tracked helper, joined with the deadline
         log.info("stopping event processor agents");
-        java.util.List<String> running = closeAll("event processor agent", "processor:", composingEventProcessorAgents, deadline);
+        ConcurrentHashMap<String, GroupRunner> plainGroups = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, GroupRunner> hostGroups = new ConcurrentHashMap<>();
+        composingEventProcessorAgents.forEach((k, v) -> (v.hostsCoHosts() ? hostGroups : plainGroups).put(k, v));
+        java.util.List<String> running = closeAll("event processor agent", "processor:", plainGroups, deadline);
+        if (running.isEmpty() && !hostGroups.isEmpty()) {
+            running = closeAll("event processor agent", "processor:", hostGroups, deadline);
+        } else if (!hostGroups.isEmpty()) {
+            running.addAll(hostGroups.keySet());     // never closed while another group may still use their co-hosts
+        }
         // and once more when they have closed (or what closed of them): nothing processed is left uncommitted
         if (flowManager != null && progress.feedsStopped) flowManager.commitProcessedAfterStop();
         if (!running.isEmpty()) {
@@ -628,6 +636,13 @@ public final class LifecycleManager {
          * so a stop removes its sources but never closes it; its processor group closes it.
          */
         default boolean coHosted() { return false; }
+
+        /**
+         * A processor group that co-hosts service groups: closed only after every other processor group has closed, as
+         * service groups with threads of their own close after all processor groups (a processor elsewhere may use a
+         * co-hosted service in its stop()).
+         */
+        default boolean hostsCoHosts() { return false; }
 
         /** True when every agent in the group is an event source: the ordered shutdown closes the whole group first. */
         default boolean hostsOnlyEventSources() { return hostsEventSource(); }

@@ -74,6 +74,20 @@ class CoHostedServiceGroupTest {
         }
     }
 
+    /** A co-hosted worker service (not an event source). */
+    public static final class Worker implements org.agrona.concurrent.Agent {
+        static volatile boolean closed;
+        @Override public int doWork() { return 0; }
+        @Override public void onClose() { closed = true; }
+        @Override public String roleName() { return "worker"; }
+    }
+
+    /** In another processor group: records whether the co-hosted worker was still open when it stopped. */
+    public static final class Stopper extends ObjectEventHandlerNode {
+        static volatile Boolean workerOpenAtStop;
+        @Override public void stop() { workerOpenAtStop = !Worker.closed; }
+    }
+
     @BeforeEach
     void reset() {
         HANDLER_THREADS.clear();
@@ -132,6 +146,45 @@ class CoHostedServiceGroupTest {
         Throwable failed = assertThrows(Throwable.class, () -> boot(web, new InMemoryEventSource<>(), "pg"));
         // as for a processor's failed boot start: the group's start fails, so the server's does (the cause is reported)
         assertTrue(chain(failed).contains("[pg]"), "the boot fails, naming the processor group: " + chain(failed));
+    }
+
+    @Test
+    void aCoHostedStartFailureFailsTheBootEvenWhenProcessorStartFailuresAreIsolated() {
+        RecordingSource web = new RecordingSource();
+        web.failStart = true;
+        web.setName("web");
+        MongooseServerConfig config = MongooseServerConfig.builder()
+                .isolateProcessorStartFailuresAtBoot(true)
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .idleStrategy(new SleepingMillisIdleStrategy(1))
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(web).name("web").broadcast(true)
+                        .agent("web-agent", new SleepingMillisIdleStrategy(1)).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .build();
+        assertThrows(Throwable.class, () -> MongooseServer.bootServer(config, rec -> { }),
+                "a configured feed that cannot start fails the boot, as with a thread of its own");
+    }
+
+    @Test
+    void aCoHostedServiceIsStillOpenWhenAProcessorInAnotherGroupStops() throws Exception {
+        Worker.closed = false;
+        Stopper.workerOpenAtStop = null;
+        MongooseServerConfig config = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .idleStrategy(new SleepingMillisIdleStrategy(1))
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build())
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg2")
+                        .idleStrategy(new SleepingMillisIdleStrategy(1))
+                        .put("stopper", new EventProcessorConfig(new Stopper())).build())
+                .addService(com.telamin.mongoose.config.ServiceConfig.builder().service(new Worker())
+                        .name("worker").agent("worker-agent", new SleepingMillisIdleStrategy(1)).build())
+                .addThread(ThreadConfig.builder().agentName("worker-agent").coHostProcessorGroup("pg").build())
+                .build();
+        MongooseServer server = MongooseServer.bootServer(config, rec -> { });
+        server.stop();
+        assertEquals(Boolean.TRUE, Stopper.workerOpenAtStop, "the co-hosting group closes after every other processor group");
+        assertTrue(Worker.closed, "and the worker is closed by the end of the stop");
     }
 
     @Test

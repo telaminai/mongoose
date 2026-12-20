@@ -250,7 +250,6 @@ public class ControlState {
         return true;
     }
 
-    /** Set by the close rule: from then on adds are refused and nothing new is started. */
     public CoHostPhase coHost(String name) {
         return coHosts.get(name);
     }
@@ -268,6 +267,7 @@ public class ControlState {
         return names;
     }
 
+    /** Set by the close rule: from then on adds are refused and nothing new is started. */
     public void closing() {
         this.closing = true;
     }

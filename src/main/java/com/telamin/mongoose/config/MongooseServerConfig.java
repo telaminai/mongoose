@@ -302,6 +302,19 @@ public class MongooseServerConfig {
     }
 
     /**
+     * The processor group that hosts service agent group {@code agentName} on its own thread, or null when the group
+     * runs on a thread of its own (the default). See {@link ThreadConfig#getCoHostProcessorGroup()}.
+     */
+    public String coHostProcessorGroupFor(String agentName) {
+        if (agentThreads == null || agentName == null) return null;
+        return agentThreads.stream()
+                .filter(cfg -> agentName.equals(cfg.getAgentName()) && cfg.getCoHostProcessorGroup() != null
+                        && !cfg.getCoHostProcessorGroup().isBlank())
+                .map(ThreadConfig::getCoHostProcessorGroup)
+                .findFirst().orElse(null);
+    }
+
+    /**
      * Resolve an {@link IdleStrategy} for a specific agent, using the supplied default if not configured.
      * <p>
      * Resolution order:
@@ -315,19 +328,6 @@ public class MongooseServerConfig {
      * @param defaultIdeIdleStrategy default strategy to use when no per-agent value is found (may be null)
      * @return resolved {@link IdleStrategy}, never {@code null} if {@code defaultIdeIdleStrategy} is non-null
      */
-    /**
-     * The processor group that hosts service agent group {@code agentName} on its own thread, or null when the group
-     * runs on a thread of its own (the default). See {@link ThreadConfig#getCoHostProcessorGroup()}.
-     */
-    public String coHostProcessorGroupFor(String agentName) {
-        if (agentThreads == null || agentName == null) return null;
-        return agentThreads.stream()
-                .filter(cfg -> agentName.equals(cfg.getAgentName()) && cfg.getCoHostProcessorGroup() != null
-                        && !cfg.getCoHostProcessorGroup().isBlank())
-                .map(ThreadConfig::getCoHostProcessorGroup)
-                .findFirst().orElse(null);
-    }
-
     public IdleStrategy getIdleStrategyOrDefault(String agentName, IdleStrategy defaultIdeIdleStrategy) {
         if (defaultIdeIdleStrategy == null && agentThreads == null) {
             return idleStrategy;

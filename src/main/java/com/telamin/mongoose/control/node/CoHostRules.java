@@ -64,7 +64,9 @@ public class CoHostRules extends EventLogNode {
         }
         state.coHost(name, CoHostPhase.STARTING);
         ControlState.Chain chain = state.openChain(req, ChainKind.CO_HOST);
-        chain.failBoot = intent.boot() && intent.failFast();
+        // a co-hosted service group is a service group: its failed boot start fails the boot whatever the processor
+        // isolation policy, as awaiting a group with a thread of its own would
+        chain.failBoot = intent.boot();
         decide("coHostStart", name, "Pending", "Starting", new ControlEffect.StartCoHost(state.nextOp(req), req, -1, name));
         return true;
     }
@@ -93,6 +95,9 @@ public class CoHostRules extends EventLogNode {
         long req = intent.requestId();
         List<String> running = state.coHostsIn(CoHostPhase.RUNNING);
         if (running.isEmpty()) return false;
+        // the close is answered once these have closed too, with their close failures: they join the close chain
+        ControlState.Chain chain = state.chain(req);
+        if (chain != null && chain.kind == ChainKind.CLOSE) chain.outstanding += running.size();
         ControlEffect[] closes = new ControlEffect[running.size()];
         for (int i = 0; i < closes.length; i++) {
             state.coHost(running.get(i), CoHostPhase.CLOSING);
@@ -110,8 +115,24 @@ public class CoHostRules extends EventLogNode {
                 CoHostPhase phase = state.coHost(result.name());
                 String from = phase == null ? "Pending" : capital(phase);
                 if (phase != null) state.coHost(result.name(), CoHostPhase.CLOSED);
-                decide(result.succeeded() && result.reason() == null ? "coHostClosed" : "coHostClosedWithErrors",
-                        result.name(), from, "Closed");
+                boolean clean = result.succeeded() && result.reason() == null;
+                ControlState.Chain chain = state.chain(result.requestId());
+                if (chain != null && chain.kind == ChainKind.CLOSE) {
+                    if (!clean && chain.failure == null) {
+                        chain.failure = "co-hosted group " + result.name() + ": " + result.reason();
+                        chain.failureKind = FailureKind.FAILED_EFFECT;
+                    }
+                    if (--chain.outstanding <= 0) {
+                        // one record per rule per cycle: the last close and the group's close are one decision
+                        long req = result.requestId();
+                        decide("groupClosed", result.name(), from, "Closed", reply(req, null,
+                                chain.failure == null ? ReplyOutcome.APPLIED : ReplyOutcome.FAILED,
+                                chain.failureKind == null ? FailureKind.FAILED_EFFECT : chain.failureKind,
+                                chain.failure == null ? "closed" : chain.failure));
+                        return true;
+                    }
+                }
+                decide(clean ? "coHostClosed" : "coHostClosedWithErrors", result.name(), from, "Closed");
             }
             default -> {
                 return false;
