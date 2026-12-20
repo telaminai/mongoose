@@ -131,6 +131,11 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         }
     }
 
+    /** For draining subclasses after they have fenced producers. Includes an offer still being enqueued. */
+    public boolean inputDrained() {
+        return published.get() == accepted.get();
+    }
+
     @Override
     public int doWork() throws Exception {
         int count = 0;

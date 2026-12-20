@@ -314,6 +314,34 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void stagedInputTimeoutIsIncompleteAndRetryDoesNotFenceTwice() throws Exception {
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        var fences = new java.util.concurrent.atomic.AtomicInteger();
+        var web = new AnsweringSource() {
+            @Override public void stopAdmitting() {
+                super.stopAdmitting();
+                fences.incrementAndGet();
+            }
+            @Override public boolean inputDrained() {
+                if (Thread.currentThread() != stoppedAdmittingOn) problems.add("off-owner drain");
+                return ready.get();
+            }
+        };
+        var server = boot(web, new InMemoryEventSource<>(), "pg");
+        try {
+            await(() -> web.agentStarted, "delegate ready");
+            assertFalse(server.shutdown().complete());
+            assertFalse(web.closed);
+        } finally {
+            ready.set(true);
+            assertTrue(server.shutdown().complete());
+        }
+        assertTrue(web.closed);
+        assertEquals(1, fences.get());
+        assertEquals(List.of(), web.problems);
+    }
+
+    @Test
     void admissionFailureIsIncompleteUntilOwnerFencesOnRetry() throws Exception {
         var web = new AnsweringSource();
         var server = boot(web, new InMemoryEventSource<>(), "pg");
@@ -402,8 +430,8 @@ class CoHostedServiceGroupTest {
                 .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup(coHosted ? "pg" : null).build())
                 .build();
         MongooseServer server = MongooseServer.bootServer(config, rec -> { });
-        // the source publishes them all at once; the processor reads at most 64 per turn at 3 ms each, so the backlog
-        // in its queue lasts about 1.2 s and the stop arrives in the middle of it
+        // Stop during a backlog spanning several source and reader turns. The queue may be momentarily
+        // empty even though the source still has accepted input to publish.
         int requests = 400;
         for (int i = 0; i < requests; i++) web.offer("request-" + i);
         await(() -> web.answered.get() > 0, "the first answer");

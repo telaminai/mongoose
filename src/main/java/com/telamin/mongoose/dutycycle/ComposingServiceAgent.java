@@ -195,6 +195,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private final java.util.Set<DrainingEventSource> fenced = java.util.Collections.newSetFromMap(
             new java.util.IdentityHashMap<>());
     private boolean stopping;
+    private volatile boolean inputPending;
     private volatile RuntimeException closeFailure;
 
     private org.agrona.concurrent.Agent delegate(ServiceAgent<?> service) {
@@ -247,6 +248,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                         }
                     }
                 }
+                inputPending = !fenced.isEmpty();
                 success.set(fenced.containsAll(startedDrains));
             } finally {
                 done.countDown();
@@ -257,7 +259,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             if (!stillRun.getAsBoolean()) return true;      // nothing runs it any more: its close or cleanup closes it
             if (System.nanoTime() - end >= 0) return false;
         }
-        return success.get();
+        if (!success.get()) return false;
+        // A temporarily empty reader queue is not a drain barrier while a source is still staging work.
+        while (inputPending) {
+            if (System.nanoTime() - end >= 0 || !stillRun.getAsBoolean()) return false;
+            Thread.sleep(1);
+        }
+        return true;
     }
 
     /** On this group's thread: true when every hosted {@link com.telamin.mongoose.service.DrainingEventSource} reports drained. */
@@ -271,7 +279,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         try {
             for (Runnable action; (action = onAgentThread.poll()) != null; ) action.run();
             if (!stopping) checkForAdded();
-            return super.doWork();
+            int work = super.doWork();
+            if (stopping && inputPending) {
+                for (var source : fenced) if (!source.inputDrained()) return work;
+                inputPending = false;
+            }
+            return work;
         } catch (Error | org.agrona.concurrent.AgentTerminationException ending) {
             terminated();      // Agrona ends this loop for these: the thread will not do more work
             throw ending;
