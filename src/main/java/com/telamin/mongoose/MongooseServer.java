@@ -156,10 +156,6 @@ public class MongooseServer implements MongooseServerController {
     private record ProcessorName(String group, String name) {
     }
 
-    /** mongoose#56: service agent groups hosting an event source, closed first by the ordered shutdown. */
-    private final Set<String> eventSourceAgentGroups = ConcurrentHashMap.newKeySet();
-    /** Service agent groups hosting a service that is not an event source: the ordered shutdown keeps them running. */
-    private final Set<String> nonEventSourceAgentGroups = ConcurrentHashMap.newKeySet();
     /** Released once the ordered shutdown has finished. */
     private final java.util.concurrent.CountDownLatch stopCompleted = new java.util.concurrent.CountDownLatch(1);
     /** Serialises admission (adds) against shutdown's snapshot: adds read-lock, the stop write-locks once. */
@@ -1250,11 +1246,6 @@ public class MongooseServer implements MongooseServerController {
                     return new ComposingWorkerServiceAgentRunner(group, groupRunner, idleStrategy);
                 });
 
-        if (service.exportedService().instance() instanceof EventSource) {
-            eventSourceAgentGroups.add(agentGroup);
-        } else {
-            nonEventSourceAgentGroups.add(agentGroup);
-        }
         composingAgentRunner.group().registerServer(service);
     }
 
@@ -1757,7 +1748,7 @@ public class MongooseServer implements MongooseServerController {
     private void awaitCoHosts(long timeoutMillis) throws InterruptedException {
         if (coHostedServiceAgents.isEmpty()) return;
         attachCoHostedGroups();
-        var hosts = toGroupRunnerMap(composingEventProcessorAgents);
+        var hosts = processorGroups();
         hosts.entrySet().removeIf(e -> !e.getValue().hostsCoHosts());
         for (var host : hosts.values()) lifecycleManager.startAgent(host.getGroupRunner());
         long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
@@ -1799,68 +1790,85 @@ public class MongooseServer implements MongooseServerController {
         });
     }
 
-    /** The service groups a stop handles: those with threads of their own, and the co-hosted ones, for source removal. */
-    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> serviceGroupsForStop() {
-        ConcurrentHashMap<String, LifecycleManager.GroupRunner> map = toGroupRunnerMap(composingServiceAgents);
-        coHostedServiceAgents.forEach((name, group) -> {
-            var host = composingEventProcessorAgents.get(group.coHostedBy());
-            map.put(name, new LifecycleManager.GroupRunner() {
-                @Override
-                public AgentRunner getGroupRunner() {
-                    return host == null ? null : host.groupRunner();  // no runner of its own
-                }
+    /** Typed snapshots keep the startup cohort stable while runtime registrations continue. */
+    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> processorGroups() {
+        var groups = new ConcurrentHashMap<String, LifecycleManager.GroupRunner>();
+        var hosts = new HashSet<String>();
+        coHostedServiceAgents.values().forEach(group -> hosts.add(group.coHostedBy()));
+        composingEventProcessorAgents.forEach((name, runner) ->
+                groups.put(name, new ProcessorLifecycle(runner, hosts.contains(name))));
+        return groups;
+    }
 
-                @Override
-                public DynamicCompositeAgent getGroup() {
-                    return group;
-                }
+    private record ProcessorLifecycle(ComposingEventProcessorAgentRunner runner, boolean hostsCoHosts)
+            implements LifecycleManager.GroupRunner {
+        public AgentRunner getGroupRunner() { return runner.groupRunner(); }
+        public ComposingEventProcessorAgent getGroup() { return runner.group(); }
+    }
 
-                @Override
-                public boolean coHosted() {
-                    return true;
-                }
+    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> dedicatedWorkers() {
+        var groups = new ConcurrentHashMap<String, LifecycleManager.GroupRunner>();
+        composingServiceAgents.forEach((name, runner) ->
+                groups.put(name, new DedicatedLifecycle(runner, lifecycleManager)));
+        return groups;
+    }
 
-                @Override
-                public boolean hostsEventSource() {
-                    return group.hostedServices().stream().anyMatch(s -> s.instance() instanceof EventSource);
-                }
+    private record DedicatedLifecycle(ComposingWorkerServiceAgentRunner runner, LifecycleManager lifecycle)
+            implements LifecycleManager.GroupRunner {
+        public AgentRunner getGroupRunner() { return runner.groupRunner(); }
+        public ComposingServiceAgent getGroup() { return runner.group(); }
+        public void startCompleteIfSupported() { getGroup().startComplete(); }
+        public boolean hostsEventSource() { return getGroup().hostsEventSource(); }
+        public boolean hostsOnlyEventSources() { return getGroup().hostsOnlyEventSources(); }
 
-                @Override
-                public boolean hostsOnlyEventSources() {
-                    return false;               // never closed as a feed-only group: its sources are removed instead
-                }
-
-                @Override
-                public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
-                    // removed on the processor group's thread, which still runs: processor groups close after the drain.
-                    // A host thread that has ended runs nothing: its cleanup after death closes the group
-                    if (host == null) return true; // no attachment, still clean up accepted staging
-                    Thread hostThread = host.groupRunner().thread();
-                    if (hostThread == null || hostThread == AgentRunner.TOMBSTONE || !hostThread.isAlive()) return true;
-                    // A detached service can still be executing its close callback.
-                    if (!host.group().runsCoHost(name)) {
-                        var attachment = attachedCoHosts.get(name);
-                        if (attachment != null && !attachment.reply().isDone()) {
-                            // Unclaimed requests can never start after a successful cancellation.
-                            if (attachment.cancel("server stopping before co-host activation")) return true;
-                            group.cancelPendingStart();
-                            try {
-                                attachment.reply().get(Math.max(0, timeoutMillis / 2),
-                                        java.util.concurrent.TimeUnit.MILLISECONDS);
-                            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException pending) {
-                                return false; // still owned: retry shutdown, never declare it quiescent
-                            }
-                            timeoutMillis /= 2;
-                        }
-                        if (!host.group().runsCoHost(name) && group.inactiveBeforeRemoval()) return true;
-                    }
-                    // a source that answers during the drain stops admitting now and stays until its host closes
-                    return removeEventSourcesForDrain(group, timeoutMillis,
-                            () -> hostThread.isAlive() && host.group().runsCoHost(name));
-                }
+        public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
+            if (!lifecycle.isLaunched(getGroupRunner())) return true;
+            return getGroup().quiesceSources(timeoutMillis, () -> {
+                Thread thread = getGroupRunner().thread();
+                return thread != null && thread != AgentRunner.TOMBSTONE && thread.isAlive();
             });
-        });
-        return map;
+        }
+    }
+
+    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> serviceGroupsForStop() {
+        var groups = dedicatedWorkers();
+        coHostedServiceAgents.forEach((name, group) -> groups.put(name, new SharedLifecycle(group,
+                composingEventProcessorAgents.get(group.coHostedBy()), attachedCoHosts.get(name))));
+        return groups;
+    }
+
+    /** A guest never closes its host's runner. Cancel pending attachment or await owner removal. */
+    private record SharedLifecycle(ComposingServiceAgent group, ComposingEventProcessorAgentRunner host,
+                                   com.telamin.mongoose.control.ControlRequest attachment)
+            implements LifecycleManager.GroupRunner {
+        public AgentRunner getGroupRunner() { return host == null ? null : host.groupRunner(); }
+        public ComposingServiceAgent getGroup() { return group; }
+        public boolean coHosted() { return true; }
+        public boolean hostsEventSource() { return group.hostsEventSource(); }
+        public boolean hostsOnlyEventSources() { return false; }
+
+        public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
+            if (host == null) return true;
+            Thread thread = host.groupRunner().thread();
+            if (thread == null || thread == AgentRunner.TOMBSTONE || !thread.isAlive()) return true;
+            String name = group.roleName();
+            if (!host.group().runsCoHost(name)) {
+                if (attachment != null && !attachment.reply().isDone()) {
+                    if (attachment.cancel("server stopping before co-host activation")) return true;
+                    group.cancelPendingStart();
+                    timeoutMillis /= 2;
+                    try {
+                        attachment.reply().get(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException pending) {
+                        return false;
+                    }
+                }
+                // A detached service can still be executing its close callback.
+                if (!host.group().runsCoHost(name) && group.inactiveBeforeRemoval()) return true;
+            }
+            return group.quiesceSources(timeoutMillis,
+                    () -> thread.isAlive() && host.group().runsCoHost(name));
+        }
     }
 
     /**
@@ -2331,35 +2339,8 @@ public class MongooseServer implements MongooseServerController {
             throw new IllegalStateException("server cannot start: it is " + lifecycleState.get()
                     + " (a server starts once and is not restarted after stop)");
         }
-        ConcurrentHashMap<String, LifecycleManager.GroupRunner> serviceGroups = new ConcurrentHashMap<>();
-        composingServiceAgents.forEach((k, v) -> serviceGroups.put(k, new LifecycleManager.GroupRunner() {
-            @Override
-            public AgentRunner getGroupRunner() {
-                return v.groupRunner();
-            }
-
-            @Override
-            public DynamicCompositeAgent getGroup() {
-                return v.group();
-            }
-
-            @Override
-            public void startCompleteIfSupported() {
-                v.group().startComplete();
-            }
-        }));
-        ConcurrentHashMap<String, LifecycleManager.GroupRunner> processorGroups = new ConcurrentHashMap<>();
-        composingEventProcessorAgents.forEach((k, v) -> processorGroups.put(k, new LifecycleManager.GroupRunner() {
-            @Override
-            public AgentRunner getGroupRunner() {
-                return v.groupRunner();
-            }
-
-            @Override
-            public DynamicCompositeAgent getGroup() {
-                return v.group();
-            }
-        }));
+        var serviceGroups = dedicatedWorkers();
+        var processorGroups = processorGroups();
         long startupTimeoutMillis = mongooseServerConfig == null
                 ? MongooseServerConfig.DEFAULT_STARTUP_TIMEOUT_MILLIS
                 : mongooseServerConfig.getStartupTimeoutMillis();
@@ -2677,10 +2658,10 @@ public class MongooseServer implements MongooseServerController {
                     composingServiceAgents.forEach((name, runner) -> {
                         if (runner.group().unstartedStaging()) owners.put(name, runner.group());
                     });
-                    result = lifecycleManager.closeBeforeStart(toGroupRunnerMap(composingEventProcessorAgents),
+                    result = lifecycleManager.closeBeforeStart(processorGroups(),
                             shutdownServices(false), deadline, owners);
                 } else {
-                    result = lifecycleManager.stop(true, toGroupRunnerMap(composingEventProcessorAgents),
+                    result = lifecycleManager.stop(true, processorGroups(),
                             serviceGroupsForStop(), shutdownServices(), flowManager, drainTimeoutMillis,
                             java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingStopNanos(deadline)));
                 }
@@ -2812,76 +2793,6 @@ public class MongooseServer implements MongooseServerController {
             if (runner.groupRunner().thread() == thread) return true;
         }
         return false;
-    }
-
-    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> toGroupRunnerMap(ConcurrentHashMap<String, ? extends Object> source) {
-        ConcurrentHashMap<String, LifecycleManager.GroupRunner> map = new ConcurrentHashMap<>();
-        source.forEach((k, v) -> {
-            if (v instanceof ComposingEventProcessorAgentRunner cep) {
-                map.put(k, new LifecycleManager.GroupRunner() {
-                    @Override
-                    public AgentRunner getGroupRunner() {
-                        return cep.groupRunner();
-                    }
-
-                    @Override
-                    public boolean hostsCoHosts() {
-                        String host = cep.group().roleName();
-                        return coHostedServiceAgents.values().stream().anyMatch(g -> host.equals(g.coHostedBy()));
-                    }
-
-                    @Override
-                    public DynamicCompositeAgent getGroup() {
-                        return cep.group();
-                    }
-                });
-            } else if (v instanceof ComposingWorkerServiceAgentRunner cws) {
-                map.put(k, new LifecycleManager.GroupRunner() {
-                    @Override
-                    public AgentRunner getGroupRunner() {
-                        return cws.groupRunner();
-                    }
-
-                    @Override
-                    public DynamicCompositeAgent getGroup() {
-                        return cws.group();
-                    }
-
-                    @Override
-                    public void startCompleteIfSupported() {
-                        cws.group().startComplete();
-                    }
-
-                    @Override
-                    public boolean hostsEventSource() {
-                        return eventSourceAgentGroups.contains(k);
-                    }
-
-                    @Override
-                    public boolean hostsOnlyEventSources() {
-                        // a draining source is never closed with a feed-only group before the drain: it stops admitting
-                        return eventSourceAgentGroups.contains(k) && !nonEventSourceAgentGroups.contains(k)
-                                && !cws.group().hostsDrainingSource();
-                    }
-
-                    @Override
-                    public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
-                        // Startup is fenced. No owner can acknowledge removal if launch never ran.
-                        if (!lifecycleManager.isLaunched(cws.groupRunner())) return true;
-                        return removeEventSourcesForDrain(cws.group(), timeoutMillis, () -> {
-                            Thread t = cws.groupRunner().thread();
-                            return t != null && t != AgentRunner.TOMBSTONE && t.isAlive();
-                        });
-                    }
-                });
-            }
-        });
-        return map;
-    }
-
-    private static boolean removeEventSourcesForDrain(ComposingServiceAgent group, long timeoutMillis,
-                                                      java.util.function.BooleanSupplier stillRun) throws InterruptedException {
-        return group.quiesceSources(timeoutMillis, stillRun);
     }
 
     /**
