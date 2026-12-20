@@ -11,7 +11,8 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   budget, then discard and count unpublished staging;
   published queues still drain. Use `tryOffer` to handle refusal without an exception.
   `DrainingEventSource` retains strict input draining.
-- A removed ordinary feed name can be registered again. A recoverable failure in
+- An explicitly removed feed name can be reused after successful stop and teardown.
+  A pending or failed retirement prevents rebinding its publisher. A recoverable failure in
   an ordinary worker's agent `onStart` is isolated; co-host startup remains fail-fast.
 - Mixed groups now require confirmed source removal before teardown. A stalled
   callback can leave the server stopping; retry shutdown once it returns.

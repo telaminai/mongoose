@@ -626,7 +626,7 @@ public class EventFlowManager {
                                 new EventToQueuePublisher<>(sourceName, countersService.feedPublishCounter(sourceName)),
                                 eventSource);
                     }
-                    if (previous.eventSource() == eventSource) return previous;
+                    if (previous.eventSource() == eventSource && !previous.retired()) return previous;
                     var publisher = (EventToQueuePublisher<T>) previous.queuePublisher();
                     publisher.sharedOwner(null);
                     return new EventSource_QueuePublisher<>(publisher, eventSource);
@@ -830,8 +830,15 @@ public class EventFlowManager {
         eventSourceToQueueMap.forEach((key, value) -> appendQueueDetails(appendable, key.sourceName(), value.queuePublisher()));
     }
 
+    /** Registry retirement owns stop and teardown; keep the publisher and subscriptions for a successor. */
+    public void retireBinding(String name, EventSource<?> source) {
+        eventSourceToQueueMap.computeIfPresent(new EventSourceKey<>(name),
+                (key, entry) -> entry.eventSource() == source ? entry.retire() : entry);
+    }
+
     private void forEachLifeCycleEventSource(java.util.function.Consumer<LifeCycleEventSource> action) {
         eventSourceToQueueMap.values().stream()
+                .filter(entry -> !entry.retired())
                 .map(EventSource_QueuePublisher::eventSource)
                 .filter(LifeCycleEventSource.class::isInstance)
                 .map(LifeCycleEventSource.class::cast)
@@ -914,7 +921,15 @@ public class EventFlowManager {
         private int readers;
     }
 
-    private record EventSource_QueuePublisher<T>(EventToQueuePublisher<T> queuePublisher, EventSource<T> eventSource) {
+    private record EventSource_QueuePublisher<T>(EventToQueuePublisher<T> queuePublisher, EventSource<T> eventSource,
+                                                  boolean retired) {
+        EventSource_QueuePublisher(EventToQueuePublisher<T> publisher, EventSource<T> source) {
+            this(publisher, source, false);
+        }
+
+        EventSource_QueuePublisher<T> retire() {
+            return new EventSource_QueuePublisher<>(queuePublisher, eventSource, true);
+        }
     }
 
     private record EventSourceKey_Subscriber<T>(EventSourceKey<T> eventSourceKey, Object subscriber) {

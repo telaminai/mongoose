@@ -397,6 +397,13 @@ public void removeService(String serviceName)
 3. **Unbind before stop.** Only when every group has confirmed the withdrawal (`APPLIED`) is `service.stop()` called.
    If the replies arrive after the wait, the stop runs then, on a reply-executor thread.
 
+For an explicitly removed feed, the registry also runs `tearDown()` once. The feed name is
+unavailable to a replacement until physical retirement succeeds, including withdrawal of
+aliases. Registration meanwhile throws `ServiceRegistrationException` without taking the name.
+After successful retirement a new feed can inherit the existing publisher and subscriber queues.
+The original feed must stop all producers in its lifecycle callbacks. A failed agent withdrawn
+by the framework keeps its separate, flow-owned final cleanup.
+
 **Retained ownership.** If any group did not confirm the withdrawal (it missed the broadcast, a
 `@ServiceDeregistered` handler threw, or a group failed), the service is **not** stopped. The server keeps owning it,
 and `shutdown()` stops it after every processor group has closed. A warning says

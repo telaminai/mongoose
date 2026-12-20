@@ -22,19 +22,101 @@ class OrdinarySourceShutdownTest {
         public String roleName() { return "worker"; }
     }
 
+    static class Feed extends InMemoryEventSource<Object> {
+        final AtomicInteger stops = new AtomicInteger(), teardowns = new AtomicInteger();
+        @Override public void stop() { stops.incrementAndGet(); }
+        @Override public void tearDown() { teardowns.incrementAndGet(); }
+        void connect(org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object> queue) {
+            output.addTargetQueue(queue, "reader");
+        }
+    }
+
     @Test
-    void removedOrdinaryFeedNameCanBeReused() throws Exception {
+    void removedOrdinaryFeedNameCanBeReused() {
         var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var original = new Feed();
+        var replacement = new Feed();
+        var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
         try {
-            var original = new InMemoryEventSource<>();
-            var replacement = new InMemoryEventSource<>();
             server.registerEventSource("replaceable", original);
+            original.connect(queue);
+            original.start();
+            original.publishNow("original");
+            assertEquals("original", queue.poll());
             server.removeService("replaceable");
             server.registerEventSource("replaceable", replacement);
+            replacement.start();
             replacement.publishNow("replacement");
+            assertEquals("replacement", queue.poll());
+        } finally {
+            assertTrue(server.shutdown().complete());
+            assertTrue(server.shutdown().complete());
+        }
+        for (var feed : java.util.List.of(original, replacement)) {
+            assertEquals(1, feed.stops.get());
+            assertEquals(1, feed.teardowns.get());
+        }
+    }
+
+    @Test
+    void replacementRefusedUntilStopReturns() throws Exception {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var stopping = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var original = new Feed() {
+            @Override public void stop() {
+                super.stop();
+                stopping.countDown();
+                try { release.await(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+        };
+        try {
+            server.registerEventSource("busy", original);
+            var removal = java.util.concurrent.CompletableFuture.runAsync(() -> server.removeService("busy"));
+            try {
+                assertTrue(stopping.await(3, TimeUnit.SECONDS));
+                assertThrows(com.telamin.mongoose.exception.ServiceRegistrationException.class,
+                        () -> server.registerEventSource("busy", new Feed()));
+            } finally {
+                release.countDown();
+                removal.get(3, TimeUnit.SECONDS);
+            }
+            server.registerEventSource("busy", new Feed());
         } finally {
             assertTrue(server.shutdown().complete());
         }
+        assertEquals(1, original.stops.get());
+        assertEquals(1, original.teardowns.get());
+    }
+
+    @Test
+    void failedStopDoesNotReleasePublisherForReuse() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var broken = new Feed() {
+            @Override public void stop() { super.stop(); throw new IllegalStateException("still running"); }
+        };
+        server.registerEventSource("broken", broken);
+        try {
+            assertThrows(IllegalStateException.class, () -> server.removeService("broken"));
+            assertThrows(com.telamin.mongoose.exception.ServiceRegistrationException.class,
+                    () -> server.registerEventSource("broken", new Feed()));
+        } finally {
+            assertFalse(server.shutdown().complete());
+        }
+        assertEquals(1, broken.stops.get());
+        assertEquals(1, broken.teardowns.get());
+    }
+
+    @Test
+    void removedFeedWithoutReplacementStopsOnlyOnce() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var feed = new Feed();
+        server.registerEventSource("gone", feed);
+        server.removeService("gone");
+        assertTrue(server.shutdown().complete());
+        assertEquals(1, feed.stops.get());
+        assertEquals(1, feed.teardowns.get());
     }
 
     @Test

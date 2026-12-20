@@ -171,6 +171,8 @@ public class MongooseServer implements MongooseServerController {
     private final java.util.concurrent.locks.ReentrantLock serviceLock = new java.util.concurrent.locks.ReentrantLock();
     /** Identity claims held only during a retirement's physical stop; guarded by serviceLock with name admission. */
     private final Map<Object, Integer> retirementStops = new java.util.IdentityHashMap<>();
+    // Under serviceLock: a removed feed can still own its publisher while withdrawal or stop is pending.
+    private final Map<String, Object> retiringFeeds = new java.util.HashMap<>();
     /** Pending alias withdrawals share the physical instance's final stop; guarded by serviceLock. */
     private final Map<Object, ServiceRetirement> serviceRetirements = new java.util.IdentityHashMap<>();
     /** A handle is scoped to this server, since group generations are local counters. */
@@ -739,6 +741,10 @@ public class MongooseServer implements MongooseServerController {
 
     private void reserveServiceName(Service<?> service) {
         String serviceName = service.serviceName();
+        if (service.instance() instanceof EventSource<?> && retiringFeeds.containsKey(serviceName)) {
+            throw new com.telamin.mongoose.exception.ServiceRegistrationException(
+                    "feed retirement not confirmed: " + serviceName);
+        }
         if (retirementStops.containsKey(service.instance())) {
             throw new com.telamin.mongoose.exception.ServiceRegistrationException(
                     "cannot register service instance while its retirement stop is running:" + serviceName);
@@ -906,6 +912,10 @@ public class MongooseServer implements MongooseServerController {
                 long removalId = serviceRemovalIds.incrementAndGet();
                 ServiceRetirement owner = serviceRetirements.computeIfAbsent(removed.instance(),
                         instance -> new ServiceRetirement(removed));
+                if (expected == null && removed.instance() instanceof EventSource<?> source) {
+                    retiringFeeds.put(serviceName, source);
+                    flowManager.retireBinding(serviceName, source);
+                }
                 if (expected != null && removed.instance() instanceof com.telamin.mongoose.service.LifeCycleEventSource
                         && flowManager.knowsEventSource(removed.instance())) {
                     flowManager.retainForStop((com.telamin.mongoose.service.LifeCycleEventSource<?>) removed.instance());
@@ -1095,7 +1105,15 @@ public class MongooseServer implements MongooseServerController {
             try {
                 // The flow manager owns the final stop and teardown for live registered feeds,
                 // including those withdrawn from injection after an agent failure.
-                if (!detachedFeed) service.stop();
+                if (!detachedFeed) {
+                    try {
+                        service.stop();
+                    } finally {
+                        if (service.instance() instanceof com.telamin.mongoose.service.LifeCycleEventSource<?> source) {
+                            source.tearDown();
+                        }
+                    }
+                }
                 stopped = true;
             } catch (Throwable failure) {
                 stopFailure = failure;
@@ -1104,6 +1122,9 @@ public class MongooseServer implements MongooseServerController {
                 serviceLock.lock();
                 try {
                     if (stopped) {
+                        if (service.instance() instanceof EventSource<?> && !detachedFeed) {
+                            retiringFeeds.values().removeIf(instance -> instance == service.instance());
+                        }
                         for (RemovedService alias : aliases) {
                             alias.stopped = true;
                             removedServices.remove(alias.id, alias);
