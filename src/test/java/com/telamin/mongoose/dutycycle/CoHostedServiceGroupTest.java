@@ -315,6 +315,58 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void placementIsFixedBeforeTheFirstServiceIsQueued() {
+        var group = new ComposingServiceAgent("ordinary", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                null, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        var source = new RecordingSource();
+        source.setName("feed");
+        group.registerServer(EventFeedConfig.builder().instance(source).name("feed")
+                .agent("ordinary", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        assertThrows(IllegalStateException.class, () -> group.coHostedBy("pg"));
+        assertNull(group.coHostedBy());
+        group.onClose();
+    }
+
+    @Test
+    void dedicatedRunnerKeepsItsWorkersWhenAStrictFeedJoinsAtRuntime() throws Exception {
+        var idle = new SleepingMillisIdleStrategy(1);
+        var ordinary = new RecordingSource();
+        ordinary.setName("ordinary");
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder()
+                .addEventFeed(EventFeedConfig.builder().instance(ordinary).name("ordinary").broadcast(true)
+                        .agent("dedicated", idle).build()).build(), rec -> {});
+        var strict = new AnsweringSource();
+        strict.setName("strict");
+        var late = new RecordingSource();
+        late.setName("late");
+        try {
+            await(() -> !ordinary.workThreads.isEmpty(), "ordinary source active");
+            Thread owner = ordinary.workThreads.iterator().next();
+            for (var feed : List.of(strict, late)) {
+                server.registerWorkerService(EventFeedConfig.builder().instance(feed).name(feed.getName())
+                        .broadcast(true).agent("dedicated", idle).build().toServiceAgent());
+                await(() -> !feed.workThreads.isEmpty(), "runtime source active");
+                assertEquals(Set.of(owner), feed.workThreads);
+            }
+            ordinary.offer("after activation");
+            strict.offer("strict input");
+            late.offer("late input");
+            await(() -> StagedInput.of(ordinary).published() == 1 && StagedInput.of(strict).published() == 1
+                    && StagedInput.of(late).published() == 1, "all three delegates make progress");
+            assertTrue(server.shutdown().complete());
+            assertSame(owner, strict.stoppedAdmittingOn);
+            assertFalse(StagedInput.of(strict).tryOffer("late"));
+            assertTrue(strict.problems.isEmpty(), strict.problems.toString());
+            for (var feed : List.of(ordinary, strict, late)) {
+                assertTrue(feed.closed);
+                assertEquals(1, feed.stops.get());
+            }
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    @Test
     void failedBootCanStopAnOrdinaryMixedGroupThatNeverLaunched() {
         var cfg = MongooseServerConfig.builder().shutdownTimeoutMillis(800).build();
         var server = new MongooseServer(cfg);

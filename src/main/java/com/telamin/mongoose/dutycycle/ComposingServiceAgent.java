@@ -14,13 +14,13 @@ import com.telamin.mongoose.connector.memory.StagedInput;
 import com.telamin.mongoose.dispatch.EventFlowManager;
 import com.telamin.mongoose.internal.ServiceInjector;
 import com.telamin.mongoose.service.DrainingEventSource;
+import com.telamin.mongoose.service.EventSource;
 import com.telamin.mongoose.service.scheduler.DeadWheelScheduler;
 import com.telamin.mongoose.service.scheduler.SchedulerService;
 import lombok.extern.java.Log;
 import org.agrona.concurrent.DynamicCompositeAgent;
 import org.agrona.concurrent.OneToOneConcurrentArrayQueue;
 
-import java.util.concurrent.atomic.AtomicBoolean;
 
 
 /**
@@ -40,19 +40,18 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     private final EventFlowManager eventFlowManager;
     private final MongooseServer mongooseServer;
-    private final DeadWheelScheduler scheduler;
     private final Service<SchedulerService> schedulerService;
     /**
      * Design PR 4: written by many threads (the config loader, admin, a service's own start), so many-to-one; a full
      * queue is waited on, bounded, never thrown at the first attempt.
      */
-    private final org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> toStartList =
+    private final org.agrona.concurrent.ManyToOneConcurrentArrayQueue<Runnable> toStartList =
             new org.agrona.concurrent.ManyToOneConcurrentArrayQueue<>(128);
     private final OneToOneConcurrentArrayQueue<ServiceAgent<?>> toAddList = new OneToOneConcurrentArrayQueue<>(128);
     private final org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> toCallStartupCompleteList =
             new org.agrona.concurrent.ManyToOneConcurrentArrayQueue<>(128);
     private final ServiceRegistryNode serviceRegistry = new ServiceRegistryNode();
-    private final AtomicBoolean startUpComplete = new AtomicBoolean(false);
+    private volatile boolean startUpComplete;
     /** Every service agent registered on this group, in registration order. */
     private final java.util.List<ServiceAgent<?>> hostedAgents = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -63,7 +62,6 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         super(roleName, scheduler);
         this.eventFlowManager = eventFlowManager;
         this.mongooseServer = mongooseServer;
-        this.scheduler = scheduler;
         this.schedulerService = new Service<>(scheduler, SchedulerService.class);
     }
 
@@ -74,13 +72,24 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      */
     private volatile String coHostedBy;
 
-    /** Mark this group as driven by processor group {@code processorGroup}; set once, before it starts. */
+    @FunctionalInterface
+    private interface Turn { int run() throws Exception; }
+
+    // One dispatch per turn. Only registration and shutdown change the strategy.
+    private volatile Turn turn = this::ordinaryTurn;
+
+    /** Bind placement before the first registration. Repeated attachment to the same host is idempotent. */
     public void coHostedBy(String processorGroup) {
-        if (coHostedBy != null && !coHostedBy.equals(processorGroup)) {
-            throw new IllegalStateException("service group " + roleName() + " is already co-hosted by " + coHostedBy);
+        java.util.Objects.requireNonNull(processorGroup);
+        synchronized (hostedAgents) {
+            if (processorGroup.equals(coHostedBy)) return;
+            if (coHostedBy != null || agentThread != null || !hostedAgents.isEmpty()) {
+                throw new IllegalStateException("service group placement already bound: " + roleName());
+            }
+            coHostedBy = processorGroup;
+            managed = new CoHostedServiceGroup(this);
+            turn = managed::sharedTurn;
         }
-        this.coHostedBy = processorGroup;
-        if (managed == null) managed = new CoHostedServiceGroup();
     }
 
     /** The processor group driving this group on its thread, or null when the group has a thread of its own. */
@@ -97,31 +106,45 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return hostedAgents.stream().<Service<?>>map(ServiceAgent::exportedService).toList();
     }
 
-    public <T> void registerServer(ServiceAgent<T> server) {
-        var exported = server.exportedService();
-        if (coHostedBy == null && !(exported.instance() instanceof DrainingEventSource)) {
-            hostedAgents.add(server);
-            offerBounded(toStartList, server, "service start");
-            offerBounded(toCallStartupCompleteList, server, "service start-complete");
-            return;
-        }
+    public <T> void registerServer(ServiceAgent<T> service) {
         synchronized (hostedAgents) {
-            if (stopping || endedAbnormally || closed) throw new IllegalStateException("group stopping: " + roleName());
-            if (hostedAgents.stream().anyMatch(a -> a.exportedService().serviceName().equals(exported.serviceName()))) {
-                throw new IllegalStateException("duplicate hosted service " + exported.serviceName());
+            if (coHostedBy != null || service.exportedService().instance() instanceof DrainingEventSource) {
+                registerManaged(service);
+                return;
             }
-            if (managed == null) managed = new CoHostedServiceGroup();
-            hostedAgents.add(server);
-            if (!toStartList.offer(server)) {
-                hostedAgents.remove(server);
-                throw new IllegalStateException("service group " + roleName() + ": service start request refused: mailbox full");
-            }
-            if (exported.instance() instanceof InMemoryEventSource<?> memory) managed.drain.track(exported.serviceName(), memory);
+            hostedAgents.add(service);
         }
+        // Preserve Agrona's two mailboxes. Never wait under the group lock.
+        offerBounded(toStartList, () -> {
+            toAddList.add(service);
+            prepare(service);
+        }, "service start");
+        offerBounded(toCallStartupCompleteList, service, "service start-complete");
+    }
+
+    private void registerManaged(ServiceAgent<?> service) {
+        if (stopping || endedAbnormally || closed || removal != null) {
+            throw new IllegalStateException("group stopping: " + roleName());
+        }
+        var exported = service.exportedService();
+        if (hostedAgents.stream().anyMatch(a -> a.exportedService().serviceName().equals(exported.serviceName()))) {
+            throw new IllegalStateException("duplicate hosted service " + exported.serviceName());
+        }
+        boolean firstStrict = managed == null;
+        if (firstStrict) managed = new CoHostedServiceGroup(this);
+        var delegates = managed;
+        hostedAgents.add(service);
+        if (!toStartList.offer(() -> delegates.activate(service))) {
+            hostedAgents.remove(service);
+            if (firstStrict) managed = null;
+            throw new IllegalStateException("service group " + roleName() + ": service start request refused: mailbox full");
+        }
+        if (exported.instance() instanceof InMemoryEventSource<?> memory) delegates.drain.track(exported.serviceName(), memory);
+        if (firstStrict) turn = delegates::mixedTurn;
     }
 
     /** Offer with a bounded back-off (10 s); never on an agent thread, which is refused at once. */
-    private void offerBounded(org.agrona.concurrent.ManyToOneConcurrentArrayQueue<ServiceAgent<?>> queue, ServiceAgent<?> item,
+    private <T> void offerBounded(org.agrona.concurrent.ManyToOneConcurrentArrayQueue<T> queue, T item,
                               String what) {
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
         while (!queue.offer(item)) {
@@ -157,7 +180,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
         log.info("onStart toStartList size:" + toStartList.size());
         try {
-            checkForAdded();
+            startPending();
             if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
             super.onStart();
             activated = true;
@@ -230,9 +253,17 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    private int runDelegates() throws Exception {
-        int work = super.doWork();
-        return managed == null ? work : work + managed.doWork();
+    int runAgrona() throws Exception { return super.doWork(); }
+
+    boolean startupComplete() { return startUpComplete; }
+
+    public boolean hostsEventSource() {
+        return hostedAgents.stream().anyMatch(a -> a.exportedService().instance() instanceof EventSource<?>);
+    }
+
+    public boolean hostsOnlyEventSources() {
+        return !hostedAgents.isEmpty() && !hostsDrainingSource()
+                && hostedAgents.stream().allMatch(a -> a.exportedService().instance() instanceof EventSource<?>);
     }
 
     /** True when a hosted service answers during the shutdown drain ({@link com.telamin.mongoose.service.DrainingEventSource}). */
@@ -245,9 +276,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private volatile java.util.concurrent.CompletableFuture<Boolean> removal;
 
     public void requestSourceRemoval(long deadline) {
-        if (removal == null && managed != null) managed.drain.request(deadline);
-        if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
-            removal = new java.util.concurrent.CompletableFuture<>();
+        synchronized (hostedAgents) {
+            if (removal == null && managed != null) managed.drain.request(deadline);
+            if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
+                removal = new java.util.concurrent.CompletableFuture<>();
+                turn = this::shutdownTurn;
+            }
         }
     }
 
@@ -281,26 +315,26 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     @Override
     public int doWork() throws Exception {
         try {
-            if (managed == null && removal == null) {
-                checkForAdded();
-                return super.doWork();
-            }
-            var request = removal;
-            if (request != null && !request.isDone()) quiesce(request);
-            if (!stopping) {
-                checkForAdded();
-                if (managed != null && startUpComplete.get()) managed.completeStarts();
-                else if (coHostedBy != null) return 0;
-            }
-            return runDelegates();
+            return turn.run();
         } catch (Error | org.agrona.concurrent.AgentTerminationException ending) {
             terminated();      // Agrona ends this loop for these: the thread will not do more work
             throw ending;
         }
     }
 
+    private int ordinaryTurn() throws Exception {
+        checkForAdded();
+        return super.doWork();
+    }
+
+    private int shutdownTurn() throws Exception {
+        var request = removal;
+        if (!request.isDone()) quiesce(request);
+        return progressDuringStop();
+    }
+
     public void startComplete() {
-        startUpComplete.set(true);
+        startUpComplete = true;
     }
 
     /**
@@ -339,7 +373,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private java.util.Iterator<ServiceAgent<?>> removing;
 
     private boolean removeOnOwner(java.util.function.Predicate<ServiceAgent<?>> which) {
-        if (managed != null) managed.remove(which, this);
+        if (managed != null) managed.remove(which);
         if (coHostedBy != null) return true;
         if (removing == null) removing = hostedAgents.iterator();
         while (removing.hasNext()) {
@@ -387,7 +421,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         } finally {
             if (managed != null) {
                 managed.drain.discardRemaining();
-                managed.remove(service -> true, this);
+                managed.remove(service -> true);
             }
             try {
                 super.onClose();
@@ -418,10 +452,11 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     boolean flushFailed() { return managed != null && managed.drain.flushFailed(); }
 
     int progressDuringStop() throws Exception {
-        return runDelegates();
+        int work = super.doWork();
+        return managed == null ? work : work + managed.doWork();
     }
 
-    private void prepare(ServiceAgent<?> service) {
+    void prepare(ServiceAgent<?> service) {
         var exported = service.exportedService();
         exported.init();
         serviceRegistry.init();
@@ -441,62 +476,49 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
     }
 
-    private void checkForAdded() {
-        if (!toStartList.isEmpty()) {
-            toStartList.drain(service -> {
-                if (coHostedBy == null && !(service.exportedService().instance() instanceof DrainingEventSource)) {
-                    toAddList.add(service);
-                    prepare(service);
-                } else {
-                    activateManaged(service);
-                }
-            });
-        }
+    void startPending() {
+        if (!toStartList.isEmpty()) toStartList.drain(Runnable::run);
+    }
 
+    void checkForAdded() {
+        startPending();
         if (!toAddList.isEmpty() && status() == Status.ACTIVE && tryAdd(toAddList.peek().delegate())) {
             toAddList.poll();
         }
 
-        if (startUpComplete.get() & !toCallStartupCompleteList.isEmpty()) {
-            toCallStartupCompleteList.drain(s -> {
-                s.exportedService().startComplete();
-            });
+        if (startUpComplete && !toCallStartupCompleteList.isEmpty()) {
+            toCallStartupCompleteList.drain(s -> s.exportedService().startComplete());
         }
     }
 
-    private void activateManaged(ServiceAgent<?> service) {
+    void activated(ServiceAgent<?> service) { mongooseServer.agentServiceActivated(service.exportedService()); }
+
+    void activationFailed(ServiceAgent<?> service, Throwable failed) {
         var exported = service.exportedService();
         Object instance = exported.instance();
+        if (!activated) {
+            stopRegistrations();
+            managed.drain.fenceTerminal();
+        }
+        if (instance instanceof InMemoryEventSource<?> memory) {
+            StagedInput.of(memory).terminate();
+            StagedInput.of(memory).discardStaged(Integer.MAX_VALUE);
+        }
+        boolean active = managed.contains(instance);
+        if (!active) closeDelegate(service);
         try {
-            prepare(service);
-            managed.activate(service);
-            if (instance instanceof DrainingEventSource source) managed.drain.started(source);
-            mongooseServer.agentServiceActivated(exported);
-        } catch (RuntimeException | Error failed) {
-            if (!activated) {
-                stopRegistrations();
-                managed.drain.fenceTerminal();
-            }
-            if (instance instanceof InMemoryEventSource<?> memory) {
-                StagedInput.of(memory).terminate();
-                StagedInput.of(memory).discardStaged(Integer.MAX_VALUE);
-            }
-            if (!managed.contains(instance)) closeDelegate(service);
-            try {
-                mongooseServer.agentServiceFailed(exported);
-            } catch (RuntimeException retirementFailure) {
-                if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
-            } finally {
-                // Registration publishes to the mailbox before it tracks the input.
-                // Join that critical section before retiring this failed incarnation.
-                synchronized (hostedAgents) {
-                    if (instance instanceof InMemoryEventSource<?> memory && !managed.contains(instance)) {
-                        managed.drain.retireFailed(exported.serviceName(), memory);
-                    }
-                    hostedAgents.remove(service);
+            mongooseServer.agentServiceFailed(exported);
+        } catch (RuntimeException retirementFailure) {
+            if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
+        } finally {
+            // Registration publishes to the mailbox before it tracks the input.
+            // Join that critical section before retiring this failed incarnation.
+            synchronized (hostedAgents) {
+                if (instance instanceof InMemoryEventSource<?> memory && !active) {
+                    managed.drain.retireFailed(exported.serviceName(), memory);
                 }
+                hostedAgents.remove(service);
             }
-            throw failed;
         }
     }
 }

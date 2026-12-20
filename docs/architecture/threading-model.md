@@ -66,6 +66,18 @@ group. The host supplies the idle strategy and core pinning. Do not specify sepa
 the guest. Boot checks the host exists. Runtime registration means admission, not readiness:
 check the service health gauge with monitoring enabled and the co-host group status.
 
+The server selects the worker placement before registering its first service.
+Direct users of `ComposingServiceAgent` must call `coHostedBy` before
+`registerServer` to share a processor. A second call with the same host is
+idempotent. Moving a registered group to another thread is unsupported.
+
+Each registration queues its own startup action. A dedicated group runs ordinary
+delegates through Agrona. Adding the first strict source installs a mixed duty cycle
+that keeps the existing Agrona delegates and runs strict sources on that same
+thread. Shared groups run their own activation and completion sequence. Shutdown
+installs the removal sequence on the owner. The processor changes its guest
+callback only when the active set changes.
+
 A shared thread still dispatches through the normal event queue. Keep turns finite; never
 wait synchronously for the processor, another co-host or a reply that needs this thread.
 An in-memory co-host publishes up to 64 items per turn. Use `offer` across threads;

@@ -12,17 +12,46 @@ import java.util.function.Predicate;
  * or by its cleanup helper after the owner has died.
  */
 final class CoHostedServiceGroup {
+    private final ComposingServiceAgent owner;
     final CoHostShutdownCoordinator drain = new CoHostShutdownCoordinator();
     private final ArrayList<ServiceAgent<?>> active = new ArrayList<>();
     private int next;
     private int completed;
 
-    void activate(ServiceAgent<?> service) {
-        service.delegate().onStart();
-        active.add(service);
+    CoHostedServiceGroup(ComposingServiceAgent owner) {
+        this.owner = owner;
     }
 
-    void completeStarts() {
+    // Wait for host startup before the first scheduler or delegate turn.
+    int sharedTurn() throws Exception {
+        owner.startPending();
+        if (!owner.startupComplete()) return 0;
+        completeStarts();
+        return owner.runAgrona() + doWork();
+    }
+
+    // A dedicated group can gain a strict source at runtime. Its existing
+    // workers stay in Agrona and keep their normal activation order.
+    int mixedTurn() throws Exception {
+        owner.checkForAdded();
+        if (owner.startupComplete()) completeStarts();
+        return owner.runAgrona() + doWork();
+    }
+
+    void activate(ServiceAgent<?> service) {
+        try {
+            owner.prepare(service);
+            service.delegate().onStart();
+            active.add(service);
+            if (service.exportedService().instance() instanceof DrainingEventSource source) drain.started(source);
+            owner.activated(service);
+        } catch (RuntimeException | Error failed) {
+            owner.activationFailed(service, failed);
+            throw failed;
+        }
+    }
+
+    private void completeStarts() {
         while (completed < active.size()) active.get(completed++).exportedService().startComplete();
     }
 
@@ -47,7 +76,7 @@ final class CoHostedServiceGroup {
         return active.stream().anyMatch(a -> a.exportedService().instance() == instance);
     }
 
-    void remove(Predicate<ServiceAgent<?>> which, ComposingServiceAgent owner) {
+    void remove(Predicate<ServiceAgent<?>> which) {
         for (int i = 0; i < active.size();) {
             var service = active.get(i);
             if (!which.test(service)) {

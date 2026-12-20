@@ -188,6 +188,9 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private final java.util.Set<String> coHostsFenced = new java.util.HashSet<>();
     /** The running ones, whose duty cycle runs each turn: a snapshot, read by introspection and the server's stop. */
     private volatile ComposingServiceAgent[] coHostsRunning = new ComposingServiceAgent[0];
+    // Updated only by the owner as control effects change the active set.
+    private static final java.util.function.IntSupplier NO_GUESTS = () -> 0;
+    private java.util.function.IntSupplier guestTurn = NO_GUESTS;
     /** Closed prevents new hand-offs; cleanup completion is separate because a cleanup callback may fail fatally. */
     private boolean deathCleanupComplete;
     /** Without a server: isolate a start failure in onStart instead of failing the group's start (review of #66). */
@@ -659,9 +662,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 idleCyclesCounter.increment();
                 return 0;
             }
-            // A composite installs one queued reader per turn. Do not start a burst against uninstalled local readers.
-            if (!readersReady && queueReadersToAdd.isEmpty()) readersReady = true;
-            int coHostWork = readersReady ? runCoHosts() : 0;
+            int coHostWork = guestTurn.getAsInt();
             checkQueueReaders();
             work += super.doWork();
             if (replayer != null) work += replayer.doWork();
@@ -805,8 +806,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     }
 
     private void refreshCoHostsRunning() {
-        coHostsRunning = coHostsByName.entrySet().stream().filter(e -> !coHostsFenced.contains(e.getKey()))
+        var running = coHostsByName.entrySet().stream().filter(e -> !coHostsFenced.contains(e.getKey()))
                 .map(Map.Entry::getValue).toArray(ComposingServiceAgent[]::new);
+        guestTurn = running.length == 0 ? NO_GUESTS : () -> runCoHosts(running);
+        coHostsRunning = running;
     }
 
     /**
@@ -817,9 +820,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
      */
     private boolean readersReady;
 
-    private int runCoHosts() {
-        ComposingServiceAgent[] running = coHostsRunning;
-        if (running.length == 0) return 0;
+    private int runCoHosts(ComposingServiceAgent[] running) {
+        // Agrona installs one reader per turn. Delay the first burst until all local readers are installed.
+        if (!readersReady && !queueReadersToAdd.isEmpty()) return 0;
+        readersReady = true;
         int work = 0;
         for (ComposingServiceAgent hosted : running) {
             if (!coHostsByName.containsKey(hosted.roleName()) || coHostsFenced.contains(hosted.roleName())) continue;
