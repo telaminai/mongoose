@@ -647,15 +647,14 @@ public class EventFlowManager {
         return queuePublisher;
     }
 
-    /** Configure only the current binding. The preceding publisher callback may have replaced it. */
-    @SuppressWarnings("unchecked")
-    public <T> void configureBinding(String name, EventSource<T> source, EventSource.EventWrapStrategy wrap,
-                                     java.util.function.Function<T, ?> mapper, boolean status) {
+    /** Configure the publisher returned by registration. An override may own its own registry. */
+    public <T> void configureBinding(String name, EventSource<T> source, EventToQueuePublisher<T> publisher,
+                                     EventSource.EventWrapStrategy wrap, java.util.function.Function<T, ?> mapper,
+                                     boolean status) {
         eventSourceToQueueMap.compute(new EventSourceKey<>(name), (key, entry) -> {
-            if (entry == null || entry.eventSource() != source) {
+            if (entry != null && (entry.retired() || entry.eventSource() != source || entry.queuePublisher() != publisher)) {
                 throw new IllegalStateException("superseded feed registration: " + name);
             }
-            var publisher = (EventToQueuePublisher<T>) entry.queuePublisher();
             publisher.setEventWrapStrategy(wrap);
             publisher.setDataMapper(mapper);
             publisher.setDeliverFeedStatus(status);

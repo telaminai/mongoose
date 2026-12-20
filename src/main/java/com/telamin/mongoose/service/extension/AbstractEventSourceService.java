@@ -126,7 +126,7 @@ public abstract class AbstractEventSourceService<T>
     public void setEventFlowManager(EventFlowManager eventFlowManager, String serviceName) {
         this.serviceName = serviceName;
         var publisher = eventFlowManager.registerEventSource(serviceName, this);
-        eventFlowManager.configureBinding(serviceName, this, eventWrapStrategy, dataMapper, feedStatusEvents);
+        eventFlowManager.configureBinding(serviceName, this, publisher, eventWrapStrategy, dataMapper, feedStatusEvents);
         output = publisher;
         subscriptionKey = new EventSubscriptionKey<>(
                 new EventSourceKey<>(serviceName),
