@@ -140,7 +140,14 @@ class OrdinarySourceShutdownTest {
     @Test void waitForWork() throws Exception { verifyBarrier(false); }
     @Test void waitForRemovalCallback() throws Exception { verifyBarrier(true); }
 
+    @Test void removalCapCannotBypassWork() throws Exception { verifyBarrier(false, 8_000); }
+    @Test void removalCapCannotBypassClose() throws Exception { verifyBarrier(true, 8_000); }
+
     private void verifyBarrier(boolean gateClose) throws Exception {
+        verifyBarrier(gateClose, 800);
+    }
+
+    private void verifyBarrier(boolean gateClose, int budget) throws Exception {
         var ready = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var closes = new AtomicInteger();
@@ -163,7 +170,7 @@ class OrdinarySourceShutdownTest {
         source.setName("live");
         var other = new InMemoryEventSource<>();
         other.setName("other");
-        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(800)
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(budget)
                 .addService(ServiceConfig.builder().service(new Worker()).name("worker")
                         .agent("a", new SleepingMillisIdleStrategy(1)).build())
                 .addEventFeed(EventFeedConfig.builder().instance(source).name("live").broadcast(true)

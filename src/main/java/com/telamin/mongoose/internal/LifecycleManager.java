@@ -410,12 +410,9 @@ public final class LifecycleManager {
                     }
                     if (removed) {
                         progress.sourcesRemoved.add(name);
-                    } else if (group.coHosted() || group.hasDrainingSource() || remainingMillis(deadline) == 0) {
-                        unfenced.add(name);
                     } else {
-                        // Preserve the dedicated runner's best-effort removal cap.
-                        log.warning("event sources in service agent " + name + " not removed, stopping them anyway");
-                        progress.sourcesRemoved.add(name);
+                        // The cap bounds our wait. It cannot establish that the delegate stopped.
+                        unfenced.add(name);
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

@@ -94,8 +94,8 @@ see inside an arbitrary source.
 Ordinary workers still use Agrona's dynamic composite and its error handler.
 They retain the existing lifecycle limitations. A delegate that never starts may
 never receive `onClose`. A sibling can retain an injected service whose delegate
-failed to start. After the five-second removal cap an ordinary source can be
-stopped while still running if the server has shutdown time left. Removing an
+failed to start. Mixed groups require the owner to confirm source removal.
+If the five-second cap expires, retry shutdown after the owner returns. Removing an
 ordinary feed explicitly can lead to another stop at shutdown. Do not rely on
 feed-name reuse to reset pending publications, cached data or acknowledgements.
 
