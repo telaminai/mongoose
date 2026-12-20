@@ -487,7 +487,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             } catch (RuntimeException retirementFailure) {
                 if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
             } finally {
-                hostedAgents.remove(service);
+                // Registration publishes to the mailbox before it tracks the input.
+                // Join that critical section before retiring this failed incarnation.
+                synchronized (hostedAgents) {
+                    if (instance instanceof InMemoryEventSource<?> memory && !managed.contains(instance)) {
+                        managed.drain.retireFailed(exported.serviceName(), memory);
+                    }
+                    hostedAgents.remove(service);
+                }
             }
             throw failed;
         }

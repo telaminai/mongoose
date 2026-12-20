@@ -1706,21 +1706,27 @@ public class MongooseServer implements MongooseServerController {
             throw new IllegalStateException("co-hosted service agent group " + agentGroup + " has ended (detached or"
                     + " closed); service " + service + " cannot be added to it");
         }
-        synchronized (coHostLock) {
-            if (coHostedServiceAgents.get(agentGroup) != group) throw new IllegalStateException("stale group " + agentGroup);
-            if (registeredServices.containsKey(service.exportedService().serviceName())) {
-                throw new IllegalStateException("service already registered: " + service.exportedService().serviceName());
-            }
-            group.registerServer(service);
-        }
-        attachGroup(agentGroup, group);
+        attachGroup(agentGroup, group, service);
     }
 
-    private void attachGroup(String name, ComposingServiceAgent group) {
-        var runner = composingEventProcessorAgents.get(group.coHostedBy());
-        if (runner == null) return; // boot loader has not created this host yet
+    private void attachGroup(String name, ComposingServiceAgent group, ServiceAgent<?> registration) {
+        ComposingEventProcessorAgentRunner runner;
         synchronized (coHostLock) {
-            if (coHostedServiceAgents.get(name) != group || attachedCoHosts.containsKey(name)) return;
+            if (coHostedServiceAgents.get(name) != group) {
+                if (registration != null) throw new IllegalStateException("stale group " + name);
+                return;
+            }
+            // No other caller can lose this registration by detaching a refused group
+            // between enqueue and the initial processor mailbox offer.
+            if (registration != null) {
+                String serviceName = registration.exportedService().serviceName();
+                if (registeredServices.containsKey(serviceName)) {
+                    throw new IllegalStateException("service already registered: " + serviceName);
+                }
+                group.registerServer(registration);
+            }
+            runner = composingEventProcessorAgents.get(group.coHostedBy());
+            if (runner == null || attachedCoHosts.containsKey(name)) return;
             // One immediate mailbox offer. No user health/report callbacks or waiting under this lock.
             var request = runner.group().coHost(group);
             var reply = request.reply().getNow(null);
@@ -1740,7 +1746,7 @@ public class MongooseServer implements MongooseServerController {
     private void attachCoHostedGroups() {
         coHostedServiceAgents.forEach((name, group) -> {
             try {
-                attachGroup(name, group);
+                attachGroup(name, group, null);
             } catch (RuntimeException failure) {
                 log.log(java.util.logging.Level.WARNING, "co-host attachment failed: " + name, failure);
             }

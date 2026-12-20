@@ -427,7 +427,54 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void repeatedPreparationFailuresReleaseTrackingAndPreserveLossCounts() throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var group = new ComposingServiceAgent("shared", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("pg");
+        try {
+            group.onStart();
+            group.startComplete();
+            for (int i = 0; i < 10; ++i) {
+                var broken = new InMemoryEventSource<>() {
+                    @Override public void init() { throw new IllegalArgumentException("broken"); }
+                };
+                broken.setName("retry");
+                broken.offer("item");
+                group.registerServer(EventFeedConfig.builder().instance(broken).name("retry")
+                        .agent("shared", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+                assertEquals("broken", assertThrows(IllegalArgumentException.class, group::doWork).getMessage());
+                assertEquals(1, StagedInput.of(broken).discarded());
+            }
+            var field = ComposingServiceAgent.class.getDeclaredField("managed");
+            field.setAccessible(true);
+            assertFalse(((CoHostedServiceGroup) field.get(group)).drain.hasStaging());
+            var good = new RecordingSource();
+            good.setName("retry");
+            group.registerServer(EventFeedConfig.builder().instance(good).name("retry")
+                    .agent("shared", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            group.doWork();
+            assertFalse(good.workThreads.isEmpty());
+        } finally {
+            group.onClose();
+            server.shutdown();
+        }
+        var warnings = new java.util.ArrayList<String>();
+        group.collectCloseWarnings(warnings);
+        assertTrue(warnings.contains("shared: retry discarded 10 staged items"), warnings.toString());
+    }
+
+    @Test
     void aMailboxRefusalDoesNotReserveTheCoHostName() throws Exception {
+        verifyFullMailbox(false);
+    }
+
+    @Test
+    void competingRegistrationsCannotLoseAnAcceptedFeedOnMailboxRefusal() throws Exception {
+        verifyFullMailbox(true);
+    }
+
+    private void verifyFullMailbox(boolean competing) throws Exception {
         var server = MongooseServer.bootServer(MongooseServerConfig.builder()
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
                         .put("p", new EventProcessorConfig(new ObjectEventHandlerNode() { })).build())
@@ -457,7 +504,8 @@ class CoHostedServiceGroupTest {
             source.setName("web");
             var service = EventFeedConfig.builder().instance(source).name("web").broadcast(true)
                     .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
-            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(service));
+            if (competing) verifyCompetingRefusal(server, service);
+            else assertThrows(IllegalStateException.class, () -> server.registerWorkerService(service));
             release.countDown();
             assertTrue(drained.await(5, java.util.concurrent.TimeUnit.SECONDS));
             server.registerWorkerService(service);
@@ -465,6 +513,48 @@ class CoHostedServiceGroupTest {
         } finally {
             release.countDown();
             server.shutdown();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifyCompetingRefusal(MongooseServer server, ServiceAgent<?> service) throws Exception {
+        // Pause the first caller at host lookup after enqueue. The second must
+        // either wait for this attachment decision or see a refused group.
+        var lookup = new java.util.concurrent.CountDownLatch(1);
+        var resume = new java.util.concurrent.CountDownLatch(1);
+        var first = new java.util.concurrent.FutureTask<Void>(() -> { server.registerWorkerService(service); return null; });
+        var caller = new Thread(first);
+        var group = new ComposingServiceAgent("web-agent", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler()) {
+            @Override public String coHostedBy() {
+                if (Thread.currentThread() == caller) {
+                    lookup.countDown();
+                    try { assertTrue(resume.await(3, java.util.concurrent.TimeUnit.SECONDS)); }
+                    catch (InterruptedException e) { throw new AssertionError(e); }
+                }
+                return super.coHostedBy();
+            }
+        };
+        group.coHostedBy("pg");
+        var field = MongooseServer.class.getDeclaredField("coHostedServiceAgents");
+        field.setAccessible(true);
+        ((java.util.Map<String, ComposingServiceAgent>) field.get(server)).put("web-agent", group);
+        var other = EventFeedConfig.builder().instance(new RecordingSource()).name("other")
+                .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+        var second = new java.util.concurrent.FutureTask<Void>(() -> { server.registerWorkerService(other); return null; });
+        var competitor = new Thread(second);
+        caller.start();
+        try {
+            assertTrue(lookup.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            competitor.start();
+            await(() -> second.isDone() || competitor.getState() == Thread.State.BLOCKED, "second admission");
+        } finally {
+            resume.countDown();
+        }
+        for (var registration : List.of(first, second)) {
+            var refusal = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> registration.get(2, java.util.concurrent.TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, refusal.getCause());
         }
     }
 

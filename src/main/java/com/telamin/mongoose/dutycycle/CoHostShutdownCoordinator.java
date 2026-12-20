@@ -22,6 +22,10 @@ import java.util.logging.Level;
 final class CoHostShutdownCoordinator {
     private record Input(String name, InMemoryEventSource<?> source, StagedInput<?> staging) {}
     private final List<Input> inputs = new CopyOnWriteArrayList<>();
+    private record Loss(long discarded, long failures) {
+        Loss plus(Loss other) { return new Loss(discarded + other.discarded, failures + other.failures); }
+    }
+    private final java.util.Map<String, Loss> retired = new java.util.HashMap<>();
     private final List<DrainingEventSource> started = new ArrayList<>();
     private final Set<DrainingEventSource> fenced = Collections.newSetFromMap(new IdentityHashMap<>());
     private volatile boolean flushFailed;
@@ -30,6 +34,17 @@ final class CoHostShutdownCoordinator {
 
     void track(String name, InMemoryEventSource<?> source) {
         inputs.add(new Input(name, source, StagedInput.of(source)));
+    }
+
+    synchronized void retireFailed(String name, InMemoryEventSource<?> source) {
+        if (inputs.removeIf(input -> input.source == source && input.name.equals(name))) {
+            recordLoss(retired, name, StagedInput.of(source));
+        }
+    }
+
+    private static void recordLoss(java.util.Map<String, Loss> totals, String name, StagedInput<?> staging) {
+        var loss = new Loss(staging.discarded(), staging.releaseFailures());
+        if (loss.discarded > 0 || loss.failures > 0) totals.merge(name, loss, Loss::plus);
     }
 
     boolean hasStaging() { return !inputs.isEmpty(); }
@@ -120,13 +135,13 @@ final class CoHostShutdownCoordinator {
 
     boolean flushFailed() { return flushFailed; }
 
-    void warnings(String group, List<String> warnings) {
-        for (var input : inputs) {
-            long lost = input.staging.discarded();
-            if (lost > 0) warnings.add(group + ": " + input.name + " discarded " + lost + " staged items");
-            long failed = input.staging.releaseFailures();
-            if (failed > 0) warnings.add(group + ": " + input.name + " unconfirmed releases: " + failed);
-        }
+    synchronized void warnings(String group, List<String> warnings) {
+        var totals = new java.util.HashMap<>(retired);
+        for (var input : inputs) recordLoss(totals, input.name, input.staging);
+        totals.forEach((name, loss) -> {
+            if (loss.discarded > 0) warnings.add(group + ": " + name + " discarded " + loss.discarded + " staged items");
+            if (loss.failures > 0) warnings.add(group + ": " + name + " unconfirmed releases: " + loss.failures);
+        });
         if (flushFailed) warnings.add(group + ": replies not confirmed flushed");
     }
 }
