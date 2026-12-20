@@ -317,9 +317,11 @@ public final class LifecycleManager {
 
     public synchronized com.telamin.mongoose.StopResult closeBeforeStart(
             ConcurrentHashMap<String, ? extends GroupRunner> groups, Map<String, Service<?>> removedServices,
-            long deadline, Map<String, com.telamin.mongoose.dutycycle.ComposingServiceAgent> guests) {
+            long deadline, Map<String, com.telamin.mongoose.dutycycle.ComposingServiceAgent> owners) {
+        // A reset callback can offer to another group. Fence the entire cohort first.
+        owners.values().forEach(owner -> owner.fenceUnstartedStaging());
         java.util.List<String> running = closeAll("unstarted processor agent", "processor:", groups, deadline);
-        guests.forEach((name, owner) -> {
+        owners.forEach((name, owner) -> {
             if (!releaseUnstarted(name, owner, deadline)) running.add(name);
         });
         if (!running.isEmpty()) {
@@ -404,8 +406,7 @@ public final class LifecycleManager {
             pendingRemoval.forEach((name, group) -> {
                 try {
                     boolean removed = group.removeEventSources(remainingMillis(feedDeadline));
-                    if (removed && group.coHosted()
-                            && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
+                    if (removed && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
                         removed = releaseUnstarted(name, owner, feedDeadline);
                     }
                     if (removed) {

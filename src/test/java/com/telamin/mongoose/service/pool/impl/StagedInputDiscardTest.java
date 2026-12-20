@@ -146,6 +146,39 @@ class StagedInputDiscardTest {
         assertEquals(1, pool.availableCount());
     }
 
+    @Test
+    void preStartShutdownFencesDedicatedStrictGroupsBeforeAnyReset() {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var feeds = java.util.List.of(new FailedFeed(), new FailedFeed());
+        var resets = new AtomicInteger();
+        var admitted = new AtomicInteger();
+        var pool = new ObjectPoolManager<>(Item::new, item -> {
+            resets.incrementAndGet();
+            for (var feed : feeds) if (StagedInput.of(feed).tryOffer("late")) admitted.incrementAndGet();
+        }, 3, 1);
+        var items = java.util.List.of(pool.acquire(), pool.acquire(), pool.acquire());
+        for (int i = 0; i < feeds.size(); i++) {
+            var feed = feeds.get(i);
+            feed.setName("feed" + i);
+            server.registerWorkerService(EventFeedConfig.builder().name(feed.getName()).instance(feed)
+                    .agent("group" + i, new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            feed.offer(items.get(i));
+        }
+        feeds.getFirst().offer(items.getLast());
+        assertTrue(server.shutdown().complete());
+        assertTrue(server.shutdown().complete());
+        assertEquals(3, resets.get());
+        assertEquals(0, admitted.get());
+        for (var item : items) assertEquals(0, item.tracker.currentRefCount());
+        for (var feed : feeds) {
+            assertFalse(feed.attempted);
+            var input = StagedInput.of(feed);
+            assertFalse(input.tryOffer("late"));
+            assertEquals(input.accepted(), input.discarded());
+        }
+        assertTrue(server.lastShutdownReport().warnings().contains("group0: feed0 discarded 2 staged items"));
+    }
+
     enum End { TERMINATION, ERROR, STANDALONE, JOINED_OWNER }
 
     @org.junit.jupiter.params.ParameterizedTest

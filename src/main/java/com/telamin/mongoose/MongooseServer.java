@@ -2667,8 +2667,12 @@ public class MongooseServer implements MongooseServerController {
                         ? MongooseServerConfig.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MILLIS
                         : mongooseServerConfig.getShutdownDrainTimeoutMillis();
                 if (lifecycleState.get() == LifecycleState.STOPPING_BEFORE_START) {
+                    var owners = new HashMap<>(coHostedServiceAgents);
+                    composingServiceAgents.forEach((name, runner) -> {
+                        if (runner.group().unstartedStaging()) owners.put(name, runner.group());
+                    });
                     result = lifecycleManager.closeBeforeStart(toGroupRunnerMap(composingEventProcessorAgents),
-                            shutdownServices(false), deadline, coHostedServiceAgents);
+                            shutdownServices(false), deadline, owners);
                 } else {
                     result = lifecycleManager.stop(true, toGroupRunnerMap(composingEventProcessorAgents),
                             serviceGroupsForStop(), shutdownServices(), flowManager, drainTimeoutMillis,

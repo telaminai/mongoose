@@ -89,7 +89,9 @@ and group activation. An in-memory co-host whose group fails or is cancelled has
 drain actor: fence and release its staged input, count it, and report the loss.
 This also applies to a strict in-memory source after abnormal owner termination.
 A retryable timeout with a live owner preserves strict input. The server cannot
-see inside an arbitrary source.
+see inside an arbitrary source. If shutdown precedes startup, all registered
+strict in-memory feeds and co-hosted in-memory feeds reject further input
+before any pooled reset callback runs.
 
 Ordinary workers still use Agrona's dynamic composite and its error handler.
 They retain the existing lifecycle limitations. A delegate that never starts may

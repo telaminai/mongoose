@@ -363,10 +363,15 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    public void discardUnstartedStaging() {
-        if (agentThread != null) throw new IllegalStateException("group started: " + roleName());
+    public void fenceUnstartedStaging() {
+        if (!unstartedStaging()) return;
         stopRegistrations();
         managed.drain.fenceTerminal();
+    }
+
+    public void discardUnstartedStaging() {
+        if (agentThread != null) throw new IllegalStateException("group started: " + roleName());
+        fenceUnstartedStaging();
         managed.drain.discardRemaining();
     }
 
