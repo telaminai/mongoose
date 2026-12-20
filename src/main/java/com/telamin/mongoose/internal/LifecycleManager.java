@@ -379,8 +379,10 @@ public final class LifecycleManager {
         java.util.List<String> feedsRunning = new java.util.ArrayList<>();
         if (!progress.feedsStopped) {
             log.info("stopping feeds");
+            long now = System.nanoTime();
             long feedDeadline = Math.min(deadline,
-                    System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(EVENT_SOURCE_REMOVAL_TIMEOUT_MILLIS));
+                    now + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(EVENT_SOURCE_REMOVAL_TIMEOUT_MILLIS));
+            long publishUntil = now + Math.max(0, feedDeadline - now) / 2;
             ConcurrentHashMap<String, GroupRunner> feedOnly = new ConcurrentHashMap<>();
             var unfenced = new java.util.ArrayList<String>();
             // Fan out first; one monotonic bound for all owners. Each owner retains
@@ -392,7 +394,7 @@ public final class LifecycleManager {
                     feedOnly.put(name, group);
                 } else {
                     if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
-                        owner.requestSourceRemoval();
+                        owner.requestSourceRemoval(publishUntil);
                     }
                     pendingRemoval.put(name, group);
                 }

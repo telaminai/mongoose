@@ -65,6 +65,8 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     private volatile Thread sharedOwner;
     private volatile long cutoff = -1;
     private volatile boolean discarding;
+    private long publishUntil;
+    private boolean timedDrain;
     private final java.util.concurrent.atomic.AtomicLong discarded = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong discardReleaseFailures = new java.util.concurrent.atomic.AtomicLong();
 
@@ -89,6 +91,15 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     public final long discardedCount() { return discarded.get(); }
 
     public final long discardReleaseFailures() { return discardReleaseFailures.get(); }
+
+    /** Active owner only. Stop accepting now, but allow bounded turns of already staged work. */
+    public final void fenceForDrain(long deadline) {
+        if (!(this instanceof DrainingEventSource) && !timedDrain) {
+            publishUntil = deadline;
+            timedDrain = true;
+        }
+        fenceInput();
+    }
 
     /** Fence the whole group before a reset hook can re-enter a sibling feed. */
     public final void fenceForShutdown() {
@@ -238,7 +249,9 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         T item;
         // Standalone and manually pumped sources retain the drain-to-empty contract.
         int limit = sharedOwner == null ? Integer.MAX_VALUE : MAX_PER_TURN;
-        while (count < limit && (item = pending.poll()) != null) {
+        boolean draining = timedDrain;
+        while (count < limit && (!draining || System.nanoTime() - publishUntil < 0)
+                && (item = pending.poll()) != null) {
             try {
                 if (publishToQueue) {
                     output.publish(item);

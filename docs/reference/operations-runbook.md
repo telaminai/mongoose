@@ -104,8 +104,10 @@ that names the group and the processor. Before this, boot went ahead and the dup
 
 To check for losses, call `server.shutdownReport()` and inspect both `result()` and
 `warnings()`. A pending source removal needs a retry after the owner returns.
-A plain co-hosted in-memory feed fences offers and discards unpublished staging
-at stop, before mapping, recording or queue admission. Stop writers and wait for
+A plain co-hosted in-memory feed fences offers and attempts to publish until the
+midpoint of the remaining removal budget (at most 2.5 seconds). It stops early if
+empty. Normal per-queue drop policies apply throughout. Input still staged at the
+cutoff is discarded before mapping, recording or queue admission. Stop writers and wait for
 publication **before** shutdown if this loss is unacceptable. Use a draining
 source for strict input drain. Already published events keep their usual queue
 policy and drain deadline.

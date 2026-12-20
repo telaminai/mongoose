@@ -75,8 +75,10 @@ one input reference, not a guarantee of delivery. It returns false after the fen
 for null. On refusal the caller still owns the item. `offer` throws for a fenced
 non-null input. Never release a pooled reference again after a successful transfer.
 
-At shutdown a **plain co-hosted** `InMemoryEventSource` rejects new input and discards
-items still in its staging queue. Cleanup releases one reference per pooled input using
+At shutdown a running **plain co-hosted** `InMemoryEventSource` rejects new input and
+uses the first half of the shared removal budget to publish staged items, up to 64
+per turn. At the cutoff it discards the remainder. A retry does not extend this
+deadline. Cleanup releases one reference per pooled input using
 the same envelope rules as the queue reader. Items already sent to processor queues
 follow the normal drain. A source implementing `DrainingEventSource` instead fences
 its producers and continues processing staged input until `inputDrained()`; response

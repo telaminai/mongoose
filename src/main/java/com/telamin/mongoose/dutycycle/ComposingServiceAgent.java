@@ -254,7 +254,15 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     /** At most one outstanding shutdown command, retained across caller timeouts. */
     private volatile java.util.concurrent.CompletableFuture<Boolean> removal;
 
+    private long publishUntil;
+
     public void requestSourceRemoval() {
+        requestSourceRemoval(System.nanoTime());
+    }
+
+    public void requestSourceRemoval(long deadline) {
+        // The first request owns the publication budget, even after a failed strict fence.
+        if (removal == null) publishUntil = deadline;
         if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
             removal = new java.util.concurrent.CompletableFuture<>();
         }
@@ -276,9 +284,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     // Only the owner mutates the active list. A false reply retries failed fences,
     // never completed fences. No acknowledgement until the last onClose returns.
     private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request) {
-        fenceStaging();
-        // Bound cleanup work per turn. Strict sources keep publishing their own staged input.
-        for (var input : staged) input.memory().discardStaged(8192);
+        if (!stopping) fenceStaging(true);
+        if (System.nanoTime() - publishUntil >= 0) {
+            // Disable publication on all siblings before the first reentrant pool reset.
+            for (var input : staged) input.memory().fenceForShutdown();
+            for (var input : staged) input.memory().discardStaged(8192);
+        }
         boolean success = true;
         for (var source : startedDrains) {
             if (fenced.contains(source)) continue;
@@ -372,11 +383,21 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     private void fenceStaging() {
-        if (stopping) return;
+        fenceStaging(false);
+    }
+
+    private void fenceStaging(boolean graceful) {
         synchronized (hostedAgents) {
             stopping = true;
         }
-        for (var input : staged) input.memory().fenceForShutdown();
+        for (var input : staged) {
+            var memory = input.memory();
+            if (graceful && active.stream().anyMatch(a -> a.exportedService().instance() == memory)) {
+                memory.fenceForDrain(publishUntil);
+            } else {
+                memory.fenceForShutdown();
+            }
+        }
     }
 
     @Override

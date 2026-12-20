@@ -558,6 +558,27 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void plainCoHostDrainsSmallBacklogAcrossTurnsBeforeDiscard() {
+        var source = new RecordingSource() {
+            @Override public int doWork() throws Exception {
+                return admissionCutoff() < 0 ? 0 : super.doWork();
+            }
+        };
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        try {
+            for (int i = 0; i < 129; i++) source.offer("item" + i);
+            var report = server.shutdownReport();
+            assertTrue(report.result().complete(), report.toString());
+            assertEquals(0, source.discardedCount());
+            assertEquals(129, source.publishedCount());
+            assertEquals(java.util.stream.IntStream.range(0, 129).mapToObj(i -> "item" + i).toList(), EVENTS);
+            assertTrue(report.warnings().isEmpty());
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    @Test
     void drainingCoHostDrainsTheRemainingTurnsBeforeRemoval() throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
@@ -790,6 +811,41 @@ class CoHostedServiceGroupTest {
         assertTrue(web.closed);
         assertEquals(1, fences.get());
         assertEquals(List.of(), web.problems);
+    }
+
+    @Test
+    void strictSiblingCannotExtendPlainDeadlineAndIsNeverDiscarded() {
+        var release = new java.util.concurrent.atomic.AtomicBoolean();
+        var strict = new AnsweringSource() {
+            @Override public int doWork() throws Exception { return release.get() ? super.doWork() : 0; }
+        };
+        var plain = new RecordingSource() {
+            @Override public int doWork() { return 0; }
+        };
+        var config = MongooseServerConfig.builder().shutdownTimeoutMillis(600)
+                .addThread(ThreadConfig.builder().agentName("mixed").coHostProcessorGroup("pg").build())
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build());
+        for (RecordingSource source : List.of(strict, plain)) {
+            source.setName(source == strict ? "web" : "other");
+            config.addEventFeed(EventFeedConfig.builder().instance(source).name(source.getName()).broadcast(true)
+                    .agent("mixed", new SleepingMillisIdleStrategy(1)).build());
+        }
+        var server = MongooseServer.bootServer(config.build(), rec -> { });
+        try {
+            strict.offer("strict");
+            plain.offer("stalled");
+            assertFalse(server.shutdown().complete());
+            assertEquals(1, plain.discardedCount());
+            assertEquals(0, strict.discardedCount());
+            assertEquals(0, strict.publishedCount());
+        } finally {
+            release.set(true);
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, plain.discardedCount());
+        assertEquals(1, strict.publishedCount());
+        assertEquals(0, strict.discardedCount());
     }
 
     @Test
