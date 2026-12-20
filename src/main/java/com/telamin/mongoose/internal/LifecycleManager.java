@@ -497,6 +497,7 @@ public final class LifecycleManager {
                 stopHelpers.remove(previous);
             }
             if (progress.closed.contains(key) || progress.helpers.containsKey(key)) return;
+            if (v.coHosted()) return;           // closed by its processor group, never through that group's runner
             progress.helpers.put(key, helper(() -> closeGroup(kind, k, v), "mongoose-stop-" + k));
         });
         java.util.List<String> running = new java.util.ArrayList<>();
@@ -621,6 +622,12 @@ public final class LifecycleManager {
 
         /** True for a service agent group hosting an event source: the ordered shutdown stops its feeds first. */
         default boolean hostsEventSource() { return false; }
+
+        /**
+         * A service group co-hosted by a processor group (ThreadConfig.coHostProcessorGroup): it has no runner of its own,
+         * so a stop removes its sources but never closes it; its processor group closes it.
+         */
+        default boolean coHosted() { return false; }
 
         /** True when every agent in the group is an event source: the ordered shutdown closes the whole group first. */
         default boolean hostsOnlyEventSources() { return hostsEventSource(); }

@@ -64,6 +64,26 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         this.schedulerService = new Service<>(scheduler, SchedulerService.class);
     }
 
+    /**
+     * Co-hosted: driven by a processor group on that group's own thread ({@code ThreadConfig.coHostProcessorGroup}),
+     * not by an AgentRunner of its own. The thread, its agent mark and its core pinning belong to the processor group,
+     * so this group neither takes nor releases them.
+     */
+    private volatile String coHostedBy;
+
+    /** Mark this group as driven by processor group {@code processorGroup}; set once, before it starts. */
+    public void coHostedBy(String processorGroup) {
+        if (coHostedBy != null && !coHostedBy.equals(processorGroup)) {
+            throw new IllegalStateException("service group " + roleName() + " is already co-hosted by " + coHostedBy);
+        }
+        this.coHostedBy = processorGroup;
+    }
+
+    /** The processor group driving this group on its thread, or null when the group has a thread of its own. */
+    public String coHostedBy() {
+        return coHostedBy;
+    }
+
     /** The names of the services this group hosts: their health follows the group's thread (issue #77 review round 4). */
     public java.util.List<String> hostedServiceNames() {
         return hostedAgents.stream().map(a -> a.exportedService().serviceName()).toList();
@@ -95,9 +115,10 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     @Override
     public void onStart() {
         agentThread = Thread.currentThread();
-        com.telamin.mongoose.control.AgentThreads.enter(mongooseServer != null ? mongooseServer : this);
-        // Best-effort core pinning if configured for this agent group (guard for null during unit tests)
-        if (mongooseServer != null) {
+        if (coHostedBy == null) com.telamin.mongoose.control.AgentThreads.enter(mongooseServer != null ? mongooseServer : this);
+        // Best-effort core pinning if configured for this agent group (guard for null during unit tests);
+        // a co-hosted group runs on its processor group's thread, which that group pins
+        if (mongooseServer != null && coHostedBy == null) {
             Integer coreId = mongooseServer.resolveCoreIdForAgentName(roleName());
             if (coreId != null) {
                 com.telamin.mongoose.internal.CoreAffinity.pinCurrentThreadToCore(coreId);
@@ -124,7 +145,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         this.onTerminated = action;
     }
 
-    private void terminated() {
+    /** Package access: a co-hosting processor group reports the end of this group's work when it detaches it. */
+    void terminated() {
         Runnable action = onTerminated;
         onTerminated = null;
         if (action == null) return;
@@ -188,7 +210,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             super.onClose();
         } finally {
             // a group that never started is closed on the closing thread, which may be another agent: keep its mark
-            if (Thread.currentThread() == agentThread) com.telamin.mongoose.control.AgentThreads.exit();
+            if (coHostedBy == null && Thread.currentThread() == agentThread) com.telamin.mongoose.control.AgentThreads.exit();
         }
     }
 

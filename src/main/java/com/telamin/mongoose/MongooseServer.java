@@ -129,6 +129,14 @@ public class MongooseServer implements MongooseServerController {
     private final EventFlowManager flowManager = new EventFlowManager();
     private final ConcurrentHashMap<String, ComposingEventProcessorAgentRunner> composingEventProcessorAgents = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ComposingWorkerServiceAgentRunner> composingServiceAgents = new ConcurrentHashMap<>();
+    /**
+     * Service agent groups run on a processor group's thread (ThreadConfig.coHostProcessorGroup), by group name. They
+     * have no AgentRunner: the processor group starts, drives and closes them.
+     */
+    private final ConcurrentHashMap<String, ComposingServiceAgent> coHostedServiceAgents = new ConcurrentHashMap<>();
+    /** The co-hosted groups handed to their processor group. Guarded by coHostLock. */
+    private final Set<String> attachedCoHosts = ConcurrentHashMap.newKeySet();
+    private final Object coHostLock = new Object();
     private final ConcurrentHashMap<String, Service<?>> registeredServices = new ConcurrentHashMap<>();
     /** Audit capture service — used during processor registration to attach + auto-start. NoOp when capture is off. */
     private com.telamin.mongoose.service.audit.MongooseAuditCaptureService auditCaptureService =
@@ -1184,6 +1192,11 @@ public class MongooseServer implements MongooseServerController {
 
     private void registerWorkerServiceAdmitted(ServiceAgent<?> service) {
         String agentGroup = service.agentGroup();
+        String coHost = mongooseServerConfig == null ? null : mongooseServerConfig.coHostProcessorGroupFor(agentGroup);
+        if (coHost != null) {
+            registerCoHostedWorkerService(service, coHost);
+            return;
+        }
         IdleStrategy idleStrategy = mongooseServerConfig.lookupIdleStrategyWhenNull(service.idleStrategy(), service.agentGroup());
         log.info("registerWorkerService:" + service + " agentGroup:" + agentGroup + " idleStrategy:" + idleStrategy);
         ComposingWorkerServiceAgentRunner composingAgentRunner = composingServiceAgents.computeIfAbsent(
@@ -1639,6 +1652,121 @@ public class MongooseServer implements MongooseServerController {
      * {@code up} gauges of the services it hosts drop to 0. Under the default fatalErrorPolicy CONTAIN this is the
      * signal that replaced the process exit.
      */
+    /** A worker service whose agent group runs on processor group {@code processorGroup}'s thread. */
+    private void registerCoHostedWorkerService(ServiceAgent<?> service, String processorGroup) {
+        String agentGroup = service.agentGroup();
+        if (composingServiceAgents.containsKey(agentGroup)) {
+            throw new IllegalStateException("service agent group " + agentGroup + " already runs on a thread of its own;"
+                    + " it cannot also be co-hosted by processor group " + processorGroup);
+        }
+        log.info("registerWorkerService:" + service + " agentGroup:" + agentGroup + " co-hosted by processor group:"
+                + processorGroup);
+        ComposingServiceAgent group = coHostedServiceAgents.computeIfAbsent(agentGroup, k -> {
+            ComposingServiceAgent created = new ComposingServiceAgent(agentGroup, flowManager, this, new DeadWheelScheduler());
+            created.coHostedBy(processorGroup);
+            created.onTerminated(() -> {
+                for (String hosted : created.hostedServiceNames()) flipServiceUp(hosted, 0);
+            });
+            // a group created after the server started has missed the boot start-complete call
+            if (isStarted()) created.startComplete();
+            return created;
+        });
+        if (service.exportedService().instance() instanceof EventSource) {
+            eventSourceAgentGroups.add(agentGroup);
+        } else {
+            nonEventSourceAgentGroups.add(agentGroup);
+        }
+        group.registerServer(service);
+        attachCoHostedGroups();
+    }
+
+    /** Hand each co-hosted group whose processor group now exists to that group, once. Any thread. */
+    private void attachCoHostedGroups() {
+        if (coHostedServiceAgents.isEmpty()) return;
+        synchronized (coHostLock) {
+            coHostedServiceAgents.forEach((name, group) -> {
+                if (attachedCoHosts.contains(name)) return;
+                var runner = composingEventProcessorAgents.get(group.coHostedBy());
+                if (runner == null) return;     // attached when that processor group is built; required at start
+                runner.group().coHost(group);
+                attachedCoHosts.add(name);
+                registerCoHostedGroupHealth(name, group, runner.group().roleName(), runner.groupRunner());
+            });
+        }
+    }
+
+    /** The co-hosted groups whose processor group does not exist: a start with any of them fails. */
+    private java.util.List<String> unhostedCoHostedGroups() {
+        attachCoHostedGroups();
+        return coHostedServiceAgents.entrySet().stream()
+                .filter(e -> !attachedCoHosts.contains(e.getKey()))
+                .map(e -> e.getKey() + " -> " + e.getValue().coHostedBy())
+                .sorted().toList();
+    }
+
+    private void registerCoHostedGroupHealth(String agentGroup, ComposingServiceAgent group, String processorGroup,
+                                             AgentRunner processorRunner) {
+        Service<?> healthSvc = registeredServices.get(com.telamin.mongoose.service.health.MongooseHealthService.SERVICE_NAME);
+        if (healthSvc == null) return;
+        var health = (com.telamin.mongoose.service.health.MongooseHealthService) healthSvc.instance();
+        health.registerCheck("agent-group:" + agentGroup, "agent", ctx -> {
+            if (!isStarted() || isStopRequested()) {
+                return com.telamin.mongoose.service.health.HealthStatus.unknown("server not running");
+            }
+            Thread thread = processorRunner.thread();
+            boolean hostEnded = processorRunner.isClosed() || thread == AgentRunner.TOMBSTONE || (thread != null && !thread.isAlive());
+            boolean closed = group.status() == DynamicCompositeAgent.Status.CLOSED;
+            if (!hostEnded && !closed) return com.telamin.mongoose.service.health.HealthStatus.up();
+            for (String service : group.hostedServiceNames()) flipServiceUp(service, 0);
+            return com.telamin.mongoose.service.health.HealthStatus.down("agent group " + agentGroup + ", co-hosted by processor group "
+                    + processorGroup + ", is not running (" + (hostEnded ? "the processor group's thread ended" : "it was detached or closed")
+                    + "); its services " + group.hostedServiceNames() + " are down");
+        });
+    }
+
+    /** The service groups a stop handles: those with threads of their own, and the co-hosted ones, for source removal. */
+    private ConcurrentHashMap<String, LifecycleManager.GroupRunner> serviceGroupsForStop() {
+        ConcurrentHashMap<String, LifecycleManager.GroupRunner> map = toGroupRunnerMap(composingServiceAgents);
+        coHostedServiceAgents.forEach((name, group) -> {
+            var host = composingEventProcessorAgents.get(group.coHostedBy());
+            if (host == null) return;           // never attached: nothing of it runs
+            map.put(name, new LifecycleManager.GroupRunner() {
+                @Override
+                public AgentRunner getGroupRunner() {
+                    return host.groupRunner();  // the processor group's: read for liveness only, never closed here
+                }
+
+                @Override
+                public DynamicCompositeAgent getGroup() {
+                    return group;
+                }
+
+                @Override
+                public boolean coHosted() {
+                    return true;
+                }
+
+                @Override
+                public boolean hostsEventSource() {
+                    return eventSourceAgentGroups.contains(name);
+                }
+
+                @Override
+                public boolean hostsOnlyEventSources() {
+                    return false;               // never closed as a feed-only group: its sources are removed instead
+                }
+
+                @Override
+                public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
+                    // removed on the processor group's thread, which still runs: processor groups close after the drain
+                    return group.removeHostedAgents(
+                            agent -> agent.exportedService().instance() instanceof EventSource, timeoutMillis);
+                }
+            });
+        });
+        return map;
+    }
+
     private void registerServiceGroupHealth(String agentGroup, ComposingServiceAgent group, AgentRunner runner) {
         Service<?> healthSvc = registeredServices.get(com.telamin.mongoose.service.health.MongooseHealthService.SERVICE_NAME);
         if (healthSvc == null) return;
@@ -1754,6 +1882,7 @@ public class MongooseServer implements MongooseServerController {
                     registerEvidenceHealth(groupName, group);
                     return new ComposingEventProcessorAgentRunner(group, groupRunner, idleStrategyOverride);
                 });
+        attachCoHostedGroups();
 
         ProcessorName reservation = new ProcessorName(groupName, processorName);
         ProcessorRegistration registration = new ProcessorRegistration(processorName);
@@ -2131,8 +2260,15 @@ public class MongooseServer implements MongooseServerController {
                 : mongooseServerConfig.getStartupTimeoutMillis();
         try {
             startupThread = Thread.currentThread();
+            java.util.List<String> unhosted = unhostedCoHostedGroups();
+            if (!unhosted.isEmpty()) {
+                // never a silent fallback to a thread of its own: the operator asked for one thread
+                throw new IllegalStateException("server start failed: co-hosted service agent group(s) name processor"
+                        + " group(s) that do not exist (configure a processor in them, or remove coHostProcessorGroup): " + unhosted);
+            }
             lifecycleManager.start(registeredServices, serviceGroups, processorGroups, flowManager, registeredAgentServices,
                     startupTimeoutMillis);
+            coHostedServiceAgents.values().forEach(ComposingServiceAgent::startComplete);
         } catch (Throwable t) {
             if (isStopRequested() && !(t.getMessage() != null && t.getMessage().startsWith(LifecycleManager.STOPPED_DURING_START))) {
                 throw new IllegalStateException(LifecycleManager.STOPPED_DURING_START, t);
@@ -2403,7 +2539,7 @@ public class MongooseServer implements MongooseServerController {
                     result = lifecycleManager.closeBeforeStart(toGroupRunnerMap(composingEventProcessorAgents), shutdownServices(false), deadline);
                 } else {
                     result = lifecycleManager.stop(true, toGroupRunnerMap(composingEventProcessorAgents),
-                            toGroupRunnerMap(composingServiceAgents), shutdownServices(), flowManager, drainTimeoutMillis,
+                            serviceGroupsForStop(), shutdownServices(), flowManager, drainTimeoutMillis,
                             java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingStopNanos(deadline)));
                 }
             } catch (RuntimeException | Error e) {
