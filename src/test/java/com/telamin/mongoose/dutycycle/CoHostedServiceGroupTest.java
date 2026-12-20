@@ -989,11 +989,27 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
-    void failedStartFencesSiblingsBeforePooledCleanup() {
+    void configurationFailureReclaimsPreviouslyAdmittedInput() {
+        var first = new RecordingSource();
+        first.offer("registered");
+        var config = MongooseServerConfig.builder()
+                .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build());
+        for (var source : List.of(first, new RecordingSource())) {
+            source.setName("dup");
+            config.addEventFeed(EventFeedConfig.builder().instance(source).name("dup")
+                    .agent("sources", new SleepingMillisIdleStrategy(1)).build());
+        }
+        assertThrows(IllegalStateException.class, () -> MongooseServer.bootServer(config.build(), rec -> {}));
+        assertEquals(1, first.discardedCount());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void failedStartFencesSiblingsBeforePooledCleanup(boolean strictFirst) {
         var failed = new RecordingSource();
         failed.setName("failed");
         failed.failStart = true;
-        var sibling = new RecordingSource();
+        var sibling = strictFirst ? new AnsweringSource() : new RecordingSource();
         sibling.setName("sibling");
         sibling.offer("pending");
         failed.offer((com.telamin.mongoose.service.pool.PoolAware) () -> {
@@ -1005,7 +1021,7 @@ class CoHostedServiceGroupTest {
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
                         .put("recorder", new EventProcessorConfig(new Recorder())).build())
                 .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build());
-        for (var source : List.of(failed, sibling)) {
+        for (var source : strictFirst ? List.of(sibling, failed) : List.of(failed, sibling)) {
             cfg.addEventFeed(EventFeedConfig.builder().instance(source).name(source.getName())
                     .agent("sources", new SleepingMillisIdleStrategy(1)).build());
         }

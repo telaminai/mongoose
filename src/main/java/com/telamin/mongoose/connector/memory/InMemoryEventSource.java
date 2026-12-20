@@ -107,7 +107,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         fenceInput();
     }
 
-    /** Lifecycle failure only: no successful onStart, so there is no drain actor. */
+    /** Activation failure only: the delegate or its whole group failed, so there is no drain actor. */
     public final void fenceUnstarted() {
         discarding = true;
         fenceInput();

@@ -43,6 +43,30 @@ public final class ServerConfigurator {
         MongooseServer mongooseServer = new MongooseServer(mongooseServerConfig);
         mongooseServer.setDefaultErrorHandler(new GlobalErrorHandler(mongooseServerConfig.getFatalErrorPolicy()));
 
+        try {
+            configure(mongooseServerConfig, logRecordListener, mongooseServer);
+            mongooseServer.init();
+            mongooseServer.start();
+        } catch (Throwable failed) {
+            // Configuration can already have transferred ownership of staged input.
+            com.telamin.mongoose.StopResult stopped = null;
+            try {
+                stopped = mongooseServer.shutdown();
+            } catch (Throwable stopFailure) {
+                if (stopFailure != failed) failed.addSuppressed(stopFailure);
+            }
+            if (stopped != null && stopped.complete()) {
+                failed.addSuppressed(new IllegalStateException("boot failed; the partly started server was stopped: "
+                        + stopped));
+                throw failed;
+            }
+            throw new com.telamin.mongoose.BootFailedException(failed, mongooseServer, stopped);
+        }
+        return mongooseServer;
+    }
+
+    private static void configure(MongooseServerConfig mongooseServerConfig, LogRecordListener logRecordListener,
+                                  MongooseServer mongooseServer) {
         // Register any configured event-to-invocation strategies with the flow manager
         if (mongooseServerConfig.getEventInvokeStrategies() != null && !mongooseServerConfig.getEventInvokeStrategies().isEmpty()) {
             mongooseServerConfig.getEventInvokeStrategies().forEach((type, factory) ->
@@ -159,29 +183,6 @@ public final class ServerConfigurator {
             });
         }
 
-        //start: a failed boot stops what it started, then throws (issue #77 A1 / review round 4): under the default
-        // fatalErrorPolicy CONTAIN nothing else would stop the agent threads already running, and the caller never
-        // receives the server reference
-        try {
-            mongooseServer.init();
-            mongooseServer.start();
-        } catch (Throwable failed) {
-            com.telamin.mongoose.StopResult stopped = null;
-            try {
-                stopped = mongooseServer.shutdown();
-            } catch (Throwable stopFailure) {
-                if (stopFailure != failed) failed.addSuppressed(stopFailure);
-            }
-            if (stopped != null && stopped.complete()) {
-                failed.addSuppressed(new IllegalStateException("boot failed; the partly started server was stopped: "
-                        + stopped));
-                throw failed;
-            }
-            // cleanup incomplete: hand the caller the server, which still owns what is running (external review 3)
-            throw new com.telamin.mongoose.BootFailedException(failed, mongooseServer, stopped);
-        }
-
-        return mongooseServer;
     }
 
     /** Registers both halves of a configured pipe under one shared name.

@@ -123,6 +123,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     /** The thread that ran onStart: only it carries this group's agent mark. */
     private volatile Thread agentThread;
     private volatile boolean startCancelled;
+    private boolean activated;
 
     /** Cancellation is cooperative. The shared thread may own interruptible processor resources. */
     public void cancelPendingStart() {
@@ -146,6 +147,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             checkForAdded();
             if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
             super.onStart();
+            activated = true;
         } catch (RuntimeException | Error failed) {
             terminated();      // a failed onStart ends the loop before any work
             throw failed;
@@ -391,7 +393,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
         for (var input : staged) {
             var memory = input.memory();
-            if (memory instanceof DrainingEventSource && startedDrains.stream().noneMatch(d -> d == memory)) {
+            if (memory instanceof DrainingEventSource && (!activated || startedDrains.stream().noneMatch(d -> d == memory))) {
                 memory.fenceUnstarted();
             } else if (graceful && active.stream().anyMatch(a -> a.exportedService().instance() == memory)) {
                 memory.fenceForDrain(publishUntil);
@@ -491,7 +493,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 }
                 if (exported.instance() instanceof DrainingEventSource source) startedDrains.add(source);
             } catch (RuntimeException | Error failed) {
-                if (coHostedBy != null && !startUpComplete.get()) fenceStaging();
+                if (coHostedBy != null && !activated) fenceStaging();
                 if (exported.instance() instanceof InMemoryEventSource<?> memory && coHostedBy != null) {
                     memory.fenceUnstarted();
                     memory.discardStaged(Integer.MAX_VALUE);
