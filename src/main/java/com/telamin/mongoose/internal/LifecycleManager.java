@@ -253,7 +253,8 @@ public final class LifecycleManager {
         boolean fenced;
         boolean feedsStopped;
         boolean drained;
-        final java.util.Set<String> sourcesRemoved = new java.util.HashSet<>();
+        final java.util.Set<String> sourcesRemoved = ConcurrentHashMap.newKeySet();
+        final java.util.Set<String> warnings = ConcurrentHashMap.newKeySet();
         final java.util.Set<String> closed = new java.util.HashSet<>();
         final java.util.Map<String, Thread> helpers = new java.util.LinkedHashMap<>();
         final java.util.Set<String> servicesStopped = new java.util.HashSet<>();
@@ -373,34 +374,30 @@ public final class LifecycleManager {
                     System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(EVENT_SOURCE_REMOVAL_TIMEOUT_MILLIS));
             ConcurrentHashMap<String, GroupRunner> feedOnly = new ConcurrentHashMap<>();
             var unfenced = new java.util.ArrayList<String>();
-            var feeds = composingServiceAgents.entrySet().stream().filter(e -> e.getValue().hostsEventSource())
-                    .filter(e -> !progress.sourcesRemoved.contains(e.getKey()))
-                    .sorted(java.util.Comparator.comparing(e -> !e.getValue().hasDrainingSource())).toList();
-            int remaining = feeds.size();
-            for (var entry : feeds) {
-                String k = entry.getKey();
-                var v = entry.getValue();
-                long bound = remainingMillis(feedDeadline) / remaining--;
-                if (v.hostsOnlyEventSources()) {
-                    feedOnly.put(k, v);
+            // Fan out first; one monotonic bound for all owners. Each owner retains
+            // its own acknowledgement, so retries never join an obsolete timed wait.
+            var pendingRemoval = new java.util.TreeMap<String, GroupRunner>();
+            composingServiceAgents.forEach((name, group) -> {
+                if (!group.hostsEventSource() || progress.sourcesRemoved.contains(name)) return;
+                if (group.hostsOnlyEventSources()) {
+                    feedOnly.put(name, group);
                 } else {
-                    log.info("removing the event sources from shared service agent " + k);
-                    try {
-                        if (v.removeEventSources(bound)) {
-                            progress.sourcesRemoved.add(k);
-                        } else if (v.hasDrainingSource()) {
-                            unfenced.add(k);
-                        } else {
-                            log.warning("event sources in service agent " + k + " not removed after "
-                                    + bound + "ms, stopping them anyway");
-                        }
-                    } catch (InterruptedException e) {
-                        if (v.hasDrainingSource()) unfenced.add(k);
-                        Thread.currentThread().interrupt();
+                    if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
+                        owner.requestSourceRemoval();
                     }
+                    pendingRemoval.put(name, group);
                 }
-            }
+            });
             feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
+            pendingRemoval.forEach((name, group) -> {
+                try {
+                    if (group.removeEventSources(remainingMillis(feedDeadline))) progress.sourcesRemoved.add(name);
+                    else unfenced.add(name);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    unfenced.add(name);
+                }
+            });
             // A mixed group can have fenced its draining source but still be executing an
             // ordinary source. The flow manager stops all ordinary sources together.
             if (!unfenced.isEmpty()) {
@@ -413,12 +410,15 @@ public final class LifecycleManager {
                 return com.telamin.mongoose.StopResult.incomplete("admission or source removal pending: " + unfenced,
                         java.util.List.copyOf(pending), servicesNotStopped(registeredServices));
             }
-            Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
-            if (join(sources, feedDeadline)) {
-                progress.helpers.remove("feeds:stop");
-                if (feedsRunning.isEmpty()) progress.feedsStopped = true;
+            // A standalone feed can be backlogged behind consumers being stopped.
+            // Start processor close as in the ordinary lifecycle, but do not touch
+            // the source lifecycle until its runner has really closed.
+            if (feedsRunning.isEmpty()) {
+                if (stopFeeds(flowManager, feedDeadline)) progress.feedsStopped = true;
+                else feedsRunning.add("<event sources stopping>");
             } else {
-                feedsRunning.add("<event sources stopping>");
+                flowManager.cancelBlockedPublishes();
+                progress.warnings.add("feed close pending during processor shutdown: delivery unconfirmed");
             }
             if (!feedsRunning.isEmpty()) log.warning("feeds still stopping after their bound, carrying on: " + feedsRunning);
         }
@@ -429,11 +429,13 @@ public final class LifecycleManager {
             log.info("draining queued events, at most " + bound + "ms");
             try {
                 if (!flowManager.awaitQueuesDrained(bound)) {
+                    progress.warnings.add("queue drain deadline: delivery unconfirmed");
                     log.warning("shutdown drain timed out after " + bound + "ms, dropping "
                             + flowManager.pendingQueuedEvents() + " queued events");
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                progress.warnings.add("queue drain interrupted: delivery unconfirmed");
                 log.warning("shutdown drain interrupted, dropping " + flowManager.pendingQueuedEvents() + " queued events");
             }
             progress.drained = true;
@@ -441,7 +443,12 @@ public final class LifecycleManager {
         // the feeds stopped before the groups drained: commit what the groups have finished since (feed-delivery.md 4).
         // Only once every source has stopped: a committer may be called after its source's stop, never during it
         // (SourceCommitter.commitsAfterStop; review 3, item 5)
-        if (flowManager != null && progress.feedsStopped) flowManager.commitProcessedAfterStop();
+        if (progress.feedsStopped && !commitOnce(flowManager, "drained", deadline)) {
+            var held = new java.util.ArrayList<>(composingEventProcessorAgents.keySet());
+            held.addAll(composingServiceAgents.keySet());
+            held.add("<drain commit pending>");
+            return com.telamin.mongoose.StopResult.incomplete(null, held, servicesNotStopped(registeredServices));
+        }
 
         // 4. close processor groups, each from a tracked helper, joined with the deadline
         log.info("stopping event processor agents");
@@ -458,8 +465,6 @@ public final class LifecycleManager {
         } else if (!hostGroups.isEmpty()) {
             running.addAll(hostGroups.keySet());     // never closed while another group may still use their co-hosts
         }
-        // and once more when they have closed (or what closed of them): nothing processed is left uncommitted
-        if (flowManager != null && progress.feedsStopped) flowManager.commitProcessedAfterStop();
         if (!running.isEmpty()) {
             java.util.List<String> services = servicesNotStopped(registeredServices);
             log.warning("stop incomplete: processor group(s) " + running + " did not close within the shutdown deadline;"
@@ -472,23 +477,19 @@ public final class LifecycleManager {
         // group is still closing (review of PR 2, finding 9)
         log.info("stopping agent hosted services");
         running = closeAll("service agent", "service:", composingServiceAgents, deadline);
-        if (!progress.feedsStopped) {
-            // re-join what was left of phase 2 with what is left of the whole deadline
-            Thread sources = progress.helpers.get("feeds:stop");
-            if (sources == null || join(sources, deadline)) {
-                progress.helpers.remove("feeds:stop");
-                if (running.isEmpty()) progress.feedsStopped = true;
-                // the sources have stopped late, after the processor groups closed: their final commit now
-                if (flowManager != null) flowManager.commitProcessedAfterStop();
-            } else {
-                running.add("<event sources stopping>");
-            }
+        if (!progress.feedsStopped && running.isEmpty()) {
+            if (stopFeeds(flowManager, deadline)) progress.feedsStopped = true;
+            else running.add("<event sources stopping>");
         }
         if (!running.isEmpty()) {
             java.util.List<String> services = servicesNotStopped(registeredServices);
             log.warning("stop incomplete: service group(s) " + running + " did not close within the shutdown deadline;"
                     + " services left running for them: " + services);
             return com.telamin.mongoose.StopResult.incomplete(null, running, services);
+        }
+        if (!commitOnce(flowManager, "closed", deadline)) {
+            return com.telamin.mongoose.StopResult.incomplete(null, java.util.List.of("<final commit pending>"),
+                    servicesNotStopped(registeredServices));
         }
         if (flowManager != null && (flowManager.hasDeferredStops() || progress.helpers.containsKey("feeds:finish"))) {
             Thread finish = progress.helpers.computeIfAbsent("feeds:finish",
@@ -505,6 +506,30 @@ public final class LifecycleManager {
         }
         progress.complete = true;
         return com.telamin.mongoose.StopResult.completed();
+    }
+
+    private boolean stopFeeds(EventFlowManager flowManager, long deadline) {
+        Thread sources = progress.helpers.computeIfAbsent("feeds:stop",
+                k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
+        if (!join(sources, deadline)) return false;
+        progress.helpers.remove("feeds:stop");
+        return true;
+    }
+
+    /** A synchronous committer may block. Rejoin the same operation instead of repeating its side effects. */
+    private boolean commitOnce(EventFlowManager flow, String phase, long deadline) {
+        String key = "commit:" + phase;
+        if (flow == null || progress.closed.contains(key)) return true;
+        Thread task = progress.helpers.computeIfAbsent(key,
+                k -> helper(flow::commitProcessedAfterStop, "mongoose-feed-commit-" + phase));
+        if (!join(task, deadline)) return false;
+        progress.helpers.remove(key);
+        progress.closed.add(key);
+        return true;
+    }
+
+    public void collectWarnings(java.util.Collection<String> warnings) {
+        warnings.addAll(progress.warnings);
     }
 
     /** Stop owned resources on tracked helpers; both started and pre-start shutdown share failure/deadline handling. */

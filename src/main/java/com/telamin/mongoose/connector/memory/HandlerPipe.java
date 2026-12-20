@@ -101,13 +101,13 @@ public class HandlerPipe<T> {
     }
 
     /**
-     * Forward a value into the event source immediately. Respects the source lifecycle:
+     * Forward a value immediately, or enqueue it for a different co-host owner. Respects the source lifecycle:
      * prior to startComplete and with cache enabled, items are cached; afterwards they
      * are dispatched to subscribers.
      */
     protected void forward(Object value) {
         //noinspection unchecked
-        source.publishNow((T) value);
+        source.publishFromPipe((T) value);
     }
 
     /**

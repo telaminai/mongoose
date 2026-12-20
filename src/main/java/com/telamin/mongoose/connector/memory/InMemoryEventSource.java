@@ -60,6 +60,28 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     private final java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong published = new java.util.concurrent.atomic.AtomicLong();
 
+    private volatile Thread sharedOwner;
+    private volatile long cutoff = -1;
+
+    /** Bound explicitly by the hosting service, never inferred from an arbitrary caller's thread. */
+    public final void bindSharedOwner(Thread owner) {
+        sharedOwner = java.util.Objects.requireNonNull(owner);
+    }
+
+    /** Linearize the cutoff with admission, including offers between the counter and queue writes. */
+    public final void fenceInput() {
+        if (cutoff < 0) cutoff = accepted.getAndSet(Long.MIN_VALUE);
+    }
+
+    private long admitted() {
+        long count = accepted.get();
+        return count < 0 ? cutoff : count;
+    }
+
+    private void admit() {
+        if (accepted.incrementAndGet() < 0) throw new IllegalStateException("feed has stopped admitting input");
+    }
+
     public InMemoryEventSource() {
         super("inMemoryEventFeed");
     }
@@ -76,7 +98,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      */
     private void probeFeedStatus(EventToQueuePublisher<?> publisher) {
         if (publisher != null) {
-            publisher.feedStatusProbe(() -> startComplete.get() && published.get() == accepted.get(), false);
+            publisher.feedStatusProbe(() -> startComplete.get() && published.get() == admitted(), false);
         }
     }
 
@@ -110,8 +132,14 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         if (item == null) {
             return;
         }
-        accepted.incrementAndGet();
+        admit();
         pending.offer(item);
+    }
+
+    /** A handler pipe can have many producers; a shared source has only one dispatch owner. */
+    void publishFromPipe(T item) {
+        if (sharedOwner != null && sharedOwner != Thread.currentThread()) offer(item);
+        else publishNow(item);
     }
 
     /**
@@ -119,7 +147,10 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      */
     public void publishNow(T item) {
         if (item == null) return;
-        accepted.incrementAndGet();
+        if (sharedOwner != null && sharedOwner != Thread.currentThread()) {
+            throw new IllegalStateException("use offer from outside the co-host owner");
+        }
+        admit();
         try {
             if (publishToQueue) {
                 output.publish(item);
@@ -133,7 +164,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     /** For draining subclasses after they have fenced producers. Includes an offer still being enqueued. */
     public boolean inputDrained() {
-        return published.get() == accepted.get();
+        return published.get() == admitted();
     }
 
     @Override
@@ -141,7 +172,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         int count = 0;
         T item;
         // Standalone and manually pumped sources retain the drain-to-empty contract.
-        int limit = com.telamin.mongoose.control.AgentThreads.isProcessorThread() ? MAX_PER_TURN : Integer.MAX_VALUE;
+        int limit = sharedOwner == null ? Integer.MAX_VALUE : MAX_PER_TURN;
         while (count < limit && (item = pending.poll()) != null) {
             try {
                 if (publishToQueue) {

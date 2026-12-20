@@ -137,14 +137,8 @@ public class MongooseServer implements MongooseServerController {
     /** The co-hosted groups handed to their processor group. Guarded by coHostLock. */
     private final ConcurrentHashMap<String, com.telamin.mongoose.control.ControlRequest> attachedCoHosts =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, RuntimeException> coHostRefusals = new ConcurrentHashMap<>();
     private final Object coHostLock = new Object();
     private volatile boolean coHostStartCompleted;
-    private final Set<ComposingServiceAgent> coHostsStartCompleted = ConcurrentHashMap.newKeySet();
-
-    private void completeCoHostStart(ComposingServiceAgent group) {
-        if (coHostsStartCompleted.add(group)) group.startComplete();
-    }
     private final ConcurrentHashMap<String, Service<?>> registeredServices = new ConcurrentHashMap<>();
     /** Audit capture service — used during processor registration to attach + auto-start. NoOp when capture is off. */
     private com.telamin.mongoose.service.audit.MongooseAuditCaptureService auditCaptureService =
@@ -187,7 +181,7 @@ public class MongooseServer implements MongooseServerController {
     /** Removed services remain owned while any processor may still reference them. */
     private final ConcurrentHashMap<Long, RemovedService> removedServices = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong serviceRemovalIds = new java.util.concurrent.atomic.AtomicLong();
-    private volatile StopResult lastStopResult;
+    private volatile ShutdownReport lastReport;
     /** Configured pipes — tracked separately from registeredServices because
      *  a pipe is one logical config entry but two service registrations.
      *  Order-preserving so the admin surface lists pipes in declaration order. */
@@ -233,6 +227,7 @@ public class MongooseServer implements MongooseServerController {
      * @param mongooseServerConfig application configuration used for thread, service, and event-flow setup
      */
     public MongooseServer(MongooseServerConfig mongooseServerConfig) {
+        if (mongooseServerConfig != null) mongooseServerConfig.validateCoHosting();
         refuseRecordingOverARecording(mongooseServerConfig == null ? null : mongooseServerConfig.getReplay());
         flowManager.setReplayConfig(mongooseServerConfig == null ? null : mongooseServerConfig.getReplay());
         this.mongooseServerConfig = mongooseServerConfig;
@@ -1176,6 +1171,14 @@ public class MongooseServer implements MongooseServerController {
      *
      * @param services services to register as agent-hosted
      */
+    public void agentServiceFailed(Service<?> service) {
+        removeService(service.serviceName(), service);
+    }
+
+    public void agentServiceActivated(Service<?> service) {
+        if (isStarted() && registeredServices.get(service.serviceName()) == service) flipServiceUp(service.serviceName(), 1);
+    }
+
     public void registerAgentService(Service<?>... services) {
         registerService(services);
         registeredAgentServices.addAll(Arrays.asList(services));
@@ -1667,6 +1670,9 @@ public class MongooseServer implements MongooseServerController {
     /** A worker service whose agent group runs on processor group {@code processorGroup}'s thread. */
     private void registerCoHostedWorkerService(ServiceAgent<?> service, String processorGroup) {
         String agentGroup = service.agentGroup();
+        if (isStarted() && !composingEventProcessorAgents.containsKey(processorGroup)) {
+            throw new IllegalStateException("co-host target does not exist: " + processorGroup);
+        }
         if (composingServiceAgents.containsKey(agentGroup)) {
             throw new IllegalStateException("service agent group " + agentGroup + " already runs on a thread of its own;"
                     + " it cannot also be co-hosted by processor group " + processorGroup);
@@ -1686,56 +1692,50 @@ public class MongooseServer implements MongooseServerController {
             });
             return created;
         });
-        // a group created after the boot start-complete pass has missed it (called once per group, whoever sees it first)
-        if (coHostStartCompleted) completeCoHostStart(group);
+        if (coHostStartCompleted) group.startComplete();
         if (group.status() == DynamicCompositeAgent.Status.CLOSED) {
             throw new IllegalStateException("co-hosted service agent group " + agentGroup + " has ended (detached or"
                     + " closed); service " + service + " cannot be added to it");
         }
-        if (service.exportedService().instance() instanceof EventSource) {
-            eventSourceAgentGroups.add(agentGroup);
-        } else {
-            nonEventSourceAgentGroups.add(agentGroup);
+        synchronized (coHostLock) {
+            if (coHostedServiceAgents.get(agentGroup) != group) throw new IllegalStateException("stale group " + agentGroup);
+            if (registeredServices.containsKey(service.exportedService().serviceName())) {
+                throw new IllegalStateException("service already registered: " + service.exportedService().serviceName());
+            }
+            group.registerServer(service);
         }
-        group.registerServer(service);
-        attachCoHostedGroups();
-        RuntimeException refused = coHostRefusals.get(agentGroup);
-        if (refused != null) throw refused;
-        if (isStarted() && !attachedCoHosts.containsKey(agentGroup)) {
-            coHostedServiceAgents.remove(agentGroup, group);
-            eventSourceAgentGroups.remove(agentGroup);
-            nonEventSourceAgentGroups.remove(agentGroup);
-            throw new IllegalStateException("co-hosted service agent group " + agentGroup + " names processor group "
-                    + processorGroup + ", which does not exist");
+        attachGroup(agentGroup, group);
+    }
+
+    private void attachGroup(String name, ComposingServiceAgent group) {
+        var runner = composingEventProcessorAgents.get(group.coHostedBy());
+        if (runner == null) return; // boot loader has not created this host yet
+        synchronized (coHostLock) {
+            if (coHostedServiceAgents.get(name) != group || attachedCoHosts.containsKey(name)) return;
+            // One immediate mailbox offer. No user health/report callbacks or waiting under this lock.
+            var request = runner.group().coHost(group);
+            var reply = request.reply().getNow(null);
+            if (reply != null && !reply.applied()) {
+                if (isStarted()) coHostedServiceAgents.remove(name, group);
+                throw new IllegalStateException("co-host refused: " + name + ": " + reply.reason());
+            }
+            attachedCoHosts.put(name, request);
+        }
+        try {
+            registerCoHostedGroupHealth(name, group, runner.group().roleName(), runner.groupRunner());
+        } catch (RuntimeException error) {
+            log.log(java.util.logging.Level.WARNING, "unable to register co-host health for " + name, error);
         }
     }
 
-    /** Hand each co-hosted group whose processor group now exists to that group, once. Any thread. */
     private void attachCoHostedGroups() {
-        if (coHostedServiceAgents.isEmpty()) return;
-        synchronized (coHostLock) {
-            coHostedServiceAgents.forEach((name, group) -> {
-                if (attachedCoHosts.containsKey(name) || coHostRefusals.containsKey(name)) return;
-                var runner = composingEventProcessorAgents.get(group.coHostedBy());
-                if (runner == null) return;     // attached when that processor group is built; required at start
-                try {
-                    var request = runner.group().coHost(group);
-                    var answer = request.reply().getNow(null);
-                    if (answer != null && !answer.applied()) {
-                        throw new IllegalStateException("co-host refused: " + name + ": " + answer.reason());
-                    }
-                    attachedCoHosts.put(name, request);
-                    registerCoHostedGroupHealth(name, group, runner.group().roleName(), runner.groupRunner());
-                } catch (RuntimeException refused) {
-                    coHostRefusals.put(name, refused);
-                    // never thrown out of the sweep an unrelated admission runs: this group is reported, the rest go on
-                    group.terminated();
-                    com.telamin.mongoose.service.error.ErrorReporting.report("MongooseServer", "co-hosted service group '"
-                            + name + "' could not be handed to processor group '" + group.coHostedBy() + "'", refused,
-                            com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
-                }
-            });
-        }
+        coHostedServiceAgents.forEach((name, group) -> {
+            try {
+                attachGroup(name, group);
+            } catch (RuntimeException failure) {
+                log.log(java.util.logging.Level.WARNING, "co-host attachment failed: " + name, failure);
+            }
+        });
     }
 
     /** Validate loader-created hosts as well as the initial snapshot, before publishing STARTED. */
@@ -1751,7 +1751,7 @@ public class MongooseServer implements MongooseServerController {
             String name = entry.getKey();
             var request = attachedCoHosts.get(name);
             if (request == null) throw new IllegalStateException("server start failed: co-hosted group "
-                    + name + " has no attachment to " + entry.getValue().coHostedBy(), coHostRefusals.get(name));
+                    + name + " has no attachment to " + entry.getValue().coHostedBy());
             while (!request.reply().isDone()) {
                 if (isStopRequested()) throw new IllegalStateException(LifecycleManager.STOPPED_DURING_START);
                 if (System.nanoTime() - end >= 0) throw new IllegalStateException("co-hosted group timed out: " + name);
@@ -1774,9 +1774,10 @@ public class MongooseServer implements MongooseServerController {
             Thread thread = processorRunner.thread();
             boolean hostEnded = processorRunner.isClosed() || thread == AgentRunner.TOMBSTONE || (thread != null && !thread.isAlive());
             // not active once started: refused, failed to start, detached or closed
-            boolean closed = group.status() != DynamicCompositeAgent.Status.ACTIVE;
+            var runner = composingEventProcessorAgents.get(processorGroup);
+            boolean closed = group.status() != DynamicCompositeAgent.Status.ACTIVE || runner == null
+                    || !runner.group().runsCoHost(agentGroup);
             if (!hostEnded && !closed) return com.telamin.mongoose.service.health.HealthStatus.up();
-            for (String service : group.hostedServiceNames()) flipServiceUp(service, 0);
             return com.telamin.mongoose.service.health.HealthStatus.down("agent group " + agentGroup + ", co-hosted by processor group "
                     + processorGroup + ", is not running (" + (hostEnded ? "the processor group's thread ended" : "it was detached or closed")
                     + "); its services " + group.hostedServiceNames() + " are down");
@@ -1807,7 +1808,7 @@ public class MongooseServer implements MongooseServerController {
 
                 @Override
                 public boolean hostsEventSource() {
-                    return eventSourceAgentGroups.contains(name);
+                    return group.hostedServices().stream().anyMatch(s -> s.instance() instanceof EventSource);
                 }
 
                 @Override
@@ -1821,8 +1822,7 @@ public class MongooseServer implements MongooseServerController {
                     // A host thread that has ended runs nothing: its cleanup after death closes the group
                     Thread hostThread = host.groupRunner().thread();
                     if (hostThread == null || hostThread == AgentRunner.TOMBSTONE || !hostThread.isAlive()) return true;
-                    // detached, closed or fenced (its control plane DEAD): its duty cycle no longer runs, so it would
-                    // never process the removal; the group's close or cleanup closes it
+                    // A detached service can still be executing its close callback.
                     if (!host.group().runsCoHost(name)) {
                         var attachment = attachedCoHosts.get(name);
                         if (attachment != null && !attachment.reply().isDone()) {
@@ -1837,7 +1837,7 @@ public class MongooseServer implements MongooseServerController {
                             }
                             timeoutMillis /= 2;
                         }
-                        if (!host.group().runsCoHost(name)) return true;
+                        if (!host.group().runsCoHost(name) && group.inactiveBeforeRemoval()) return true;
                     }
                     // a source that answers during the drain stops admitting now and stays until its host closes
                     return removeEventSourcesForDrain(group, timeoutMillis,
@@ -1932,6 +1932,9 @@ public class MongooseServer implements MongooseServerController {
     private Admission admitEventProcessor(String processorName, String groupName,
                                                                          IdleStrategy idleStrategy, Supplier<DataFlow> feedConsumer,
                                                                          long deadline) {
+        if (mongooseServerConfig.coHostProcessorGroupFor(groupName) != null) {
+            throw new IllegalArgumentException("co-host placement names a processor group, not a service: " + groupName);
+        }
         IdleStrategy idleStrategyOverride = mongooseServerConfig.getIdleStrategyOrDefault(groupName, idleStrategy);
         ComposingEventProcessorAgentRunner composingEventProcessorAgentRunner = composingEventProcessorAgents.computeIfAbsent(
                 groupName,
@@ -2373,7 +2376,7 @@ public class MongooseServer implements MongooseServerController {
             awaitCoHosts(startupTimeoutMillis);
             lifecycleManager.completeHostStartup(() -> {
                 coHostStartCompleted = true;
-                coHostedServiceAgents.values().forEach(this::completeCoHostStart);
+                coHostedServiceAgents.values().forEach(ComposingServiceAgent::startComplete);
             });
         } catch (Throwable t) {
             if (isStopRequested() && !(t.getMessage() != null && t.getMessage().startsWith(LifecycleManager.STOPPED_DURING_START))) {
@@ -2535,6 +2538,11 @@ public class MongooseServer implements MongooseServerController {
      * {@code mongoose-server-stop} thread and the result says so.
      */
     public StopResult shutdown() {
+        return shutdownReport().result();
+    }
+
+    /** Same shutdown, returning warnings paired with this attempt's result. */
+    public ShutdownReport shutdownReport() {
         // a thread that cannot wait for the stop: an agent thread, a startup or stop callback, or one inside an add
         // holding the admission lock (the stop's barrier needs the write lock, and a read lock cannot be upgraded)
         boolean onAgentThread = isServerAgentThread(Thread.currentThread()) || Thread.currentThread() == startupThread
@@ -2548,7 +2556,7 @@ public class MongooseServer implements MongooseServerController {
                 break;
             }
             if (state == LifecycleState.STOPPED) {
-                return lastStopResult;
+                return lastReport;
             }
             if (state == LifecycleState.STOPPING || state == LifecycleState.STOPPING_BEFORE_START) {
                 log.info("server stop already in progress, or incomplete and resumed");
@@ -2573,7 +2581,7 @@ public class MongooseServer implements MongooseServerController {
     /** True while a handed-off stop thread is running or about to: one is enough, as attempts are serialised. */
     private final java.util.concurrent.atomic.AtomicBoolean handedOffStopRunning = new java.util.concurrent.atomic.AtomicBoolean();
 
-    private StopResult handOffStop() {
+    private ShutdownReport handOffStop() {
         if (handedOffStopRunning.compareAndSet(false, true)) {
             Thread stopper = new Thread(() -> {
                 try {
@@ -2585,12 +2593,18 @@ public class MongooseServer implements MongooseServerController {
             stopper.setDaemon(false);
             stopper.start();
         }
-        return StopResult.handedOffToStopThread();
+        return new ShutdownReport(StopResult.handedOffToStopThread(), java.util.List.of());
     }
 
     /** The result of the last stop attempt, or null if none has run. */
     public StopResult lastStopResult() {
-        return lastStopResult;
+        var report = lastReport;
+        return report == null ? null : report.result();
+    }
+
+    /** Last published attempt, or null before the first attempt finishes. */
+    public ShutdownReport lastShutdownReport() {
+        return lastReport;
     }
 
     /** True once {@link #start()} has completed and until {@link #stop()} begins. */
@@ -2616,7 +2630,7 @@ public class MongooseServer implements MongooseServerController {
     }
 
     /** One stop attempt at a time; a concurrent caller waits for it, then resumes it if it ran out. */
-    private StopResult runOrderedStop() {
+    private ShutdownReport runOrderedStop() {
         long timeoutMillis = mongooseServerConfig == null
                 ? MongooseServerConfig.DEFAULT_SHUTDOWN_TIMEOUT_MILLIS
                 : mongooseServerConfig.getShutdownTimeoutMillis();
@@ -2627,15 +2641,17 @@ public class MongooseServer implements MongooseServerController {
             acquired = stopAttempt.tryLock(remainingStopNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS);
             if (!acquired) return blockedStop("another shutdown attempt is still running");
             if (lifecycleState.get() == LifecycleState.STOPPED) {
-                return lastStopResult;
+                return lastReport;
             }
             // admission barrier: an add that passed its STOPPING check before the flip has finished creating its group
             // once this returns, so the snapshot below includes it; every later add sees STOPPING and is refused
             if (!admission.writeLock().tryLock(remainingStopNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS)) {
-                return lastStopResult = blockedStop("an admitted operation has not returned");
+                return lastReport = blockedStop("an admitted operation has not returned");
             }
             admission.writeLock().unlock();
             stopThread = Thread.currentThread();
+            coHostedServiceAgents.values().forEach(g -> g.closeDeadline(deadline));
+            composingServiceAgents.values().forEach(r -> r.group().closeDeadline(deadline));
             StopResult result;
             try {
                 long drainTimeoutMillis = mongooseServerConfig == null
@@ -2656,14 +2672,7 @@ public class MongooseServer implements MongooseServerController {
             }
             // A failed callback on a joined agent is not a live thread. Preserve the outcome,
             // but do not strand unrelated sinks, audit capture or other services on every retry.
-            var warnings = new java.util.ArrayList<String>();
-            composingServiceAgents.values().forEach(r -> r.group().collectCloseWarnings(warnings));
-            coHostedServiceAgents.values().forEach(g -> g.collectCloseWarnings(warnings));
-            composingEventProcessorAgents.forEach((name, runner) -> {
-                if (runner.group().peerWaitFailed()) warnings.add(name + ": peer release not confirmed");
-            });
-            warnings.sort(String::compareTo);
-            if (!warnings.isEmpty()) result = result.withWarnings(warnings);
+            var warnings = shutdownWarnings();
             if (result.complete()) {
                 // the processors have stopped: close every audit capture still recording, so its queue is flushed and
                 // closed rather than left open until the JVM exits
@@ -2684,27 +2693,29 @@ public class MongooseServer implements MongooseServerController {
                     java.util.concurrent.TimeUnit.NANOSECONDS.timedJoin(auditStopThread, left);
                 }
                 if (auditStopThread.isAlive()) {
-                    return lastStopResult = StopResult.incomplete(null, java.util.List.of("<audit capture stopping>"),
-                            java.util.List.of()).withWarnings(warnings);
+                    return lastReport = new ShutdownReport(StopResult.incomplete(null, java.util.List.of("<audit capture stopping>"),
+                            java.util.List.of()), warnings);
                 }
                 if (auditStopFailure != null) {
-                    return lastStopResult = StopResult.incomplete(null,
+                    return lastReport = new ShutdownReport(StopResult.incomplete(null,
                             java.util.List.of("<audit capture stop failed: " + auditStopFailure + ">"),
-                            java.util.List.of()).withWarnings(warnings);
+                            java.util.List.of()), warnings);
                 }
-                lastStopResult = result;            // before the latch: a woken awaitStopped reads this attempt
+                lastReport = new ShutdownReport(result, warnings);            // before the latch: a woken awaitStopped reads this attempt
                 lifecycleState.set(LifecycleState.STOPPED);
                 stopCompleted.countDown();
                 replyExecutor.shutdown();           // queued completions still run; later ones get a thread of their own
             } else {
                 result = result.withHeldNames(heldNames());
                 log.warning("server stop incomplete: " + result);
-                lastStopResult = result;
+                lastReport = new ShutdownReport(result, warnings);
             }
-            return result;
+            return lastReport;
         } catch (InterruptedException e) {
             interrupted = true;
-            return blockedStop("shutdown wait was interrupted");
+            var blocked = blockedStop("shutdown wait was interrupted");
+            if (acquired) lastReport = blocked;
+            return blocked;
         } finally {
             if (acquired) stopAttempt.unlock();
             if (interrupted) Thread.currentThread().interrupt();
@@ -2735,10 +2746,25 @@ public class MongooseServer implements MongooseServerController {
         return Math.max(0, deadline - System.nanoTime());
     }
 
-    private StopResult blockedStop(String reason) {
+    private java.util.List<String> shutdownWarnings() {
+        var warnings = new java.util.ArrayList<String>();
+        composingServiceAgents.values().forEach(r -> r.group().collectCloseWarnings(warnings));
+        coHostedServiceAgents.values().forEach(g -> g.collectCloseWarnings(warnings));
+        composingEventProcessorAgents.forEach((name, runner) -> {
+            if (runner.group().peerWaitFailed()) warnings.add(name + ": peer release not confirmed");
+        });
+        lifecycleManager.collectWarnings(warnings);
+        flowManager.collectStopWarnings(warnings);
+        warnings.sort(String::compareTo);
+        return warnings;
+    }
+
+    private ShutdownReport blockedStop(String reason) {
         java.util.List<String> groups = new java.util.ArrayList<>(composingEventProcessorAgents.keySet());
         groups.addAll(composingServiceAgents.keySet());
-        return StopResult.incomplete(reason, groups, new java.util.ArrayList<>(registeredServices.keySet()));
+        groups.addAll(coHostedServiceAgents.keySet());
+        return new ShutdownReport(StopResult.incomplete(reason, groups,
+                new java.util.ArrayList<>(registeredServices.keySet())), shutdownWarnings());
     }
 
     private void awaitStopCompletedUninterruptibly() {
@@ -2820,6 +2846,8 @@ public class MongooseServer implements MongooseServerController {
 
                     @Override
                     public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
+                        // Startup is fenced. No owner can acknowledge removal if launch never ran.
+                        if (!lifecycleManager.isLaunched(cws.groupRunner())) return true;
                         return removeEventSourcesForDrain(cws.group(), timeoutMillis, () -> {
                             Thread t = cws.groupRunner().thread();
                             return t != null && t != AgentRunner.TOMBSTONE && t.isAlive();
@@ -2831,20 +2859,9 @@ public class MongooseServer implements MongooseServerController {
         return map;
     }
 
-    /**
-     * Before the shutdown drain: each {@link com.telamin.mongoose.service.DrainingEventSource} in the group stops
-     * admitting (on the group's thread, at most half the bound) and stays; every other event source is removed, with
-     * the time left, whatever the first step returned.
-     */
     private static boolean removeEventSourcesForDrain(ComposingServiceAgent group, long timeoutMillis,
                                                       java.util.function.BooleanSupplier stillRun) throws InterruptedException {
-        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-        boolean stopped = !group.hostsDrainingSource() || group.stopAdmitting(timeoutMillis / 2, stillRun);
-        long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - System.nanoTime()));
-        boolean removed = group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
-                && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
-        if (!removed) log.warning("ordinary source removal timed out: " + group.roleName());
-        return stopped && removed;
+        return group.quiesceSources(timeoutMillis, stillRun);
     }
 
     /**

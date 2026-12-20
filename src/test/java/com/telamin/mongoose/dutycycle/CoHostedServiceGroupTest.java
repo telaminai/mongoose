@@ -284,6 +284,175 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void delegateOnStartFailsBootBeforeStartComplete() {
+        var started = new java.util.concurrent.atomic.AtomicBoolean();
+        var completed = new java.util.concurrent.atomic.AtomicBoolean();
+        var source = new RecordingSource() {
+            @Override public void onStart() {
+                started.set(true);
+                throw new IllegalStateException("delegate refused");
+            }
+            @Override public void startComplete() { completed.set(true); }
+        };
+        assertThrows(Exception.class, () -> boot(source, new InMemoryEventSource<>(), "pg"));
+        assertTrue(started.get());
+        assertFalse(completed.get());
+        assertTrue(source.closed);
+    }
+
+    @Test
+    void rejectAmbiguousPlacementButLeaveUnrelatedOverridesAlone() {
+        var shared = ThreadConfig.builder().agentName("a").coHostProcessorGroup("host").build();
+        var plain = ThreadConfig.builder().agentName("a").build();
+        assertThrows(IllegalArgumentException.class, () -> MongooseServerConfig.builder()
+                .addThread(shared).addThread(plain).build().validateCoHosting());
+        assertThrows(IllegalArgumentException.class, () -> MongooseServerConfig.builder()
+                .addThread(ThreadConfig.builder().agentName("a").coHostProcessorGroup(" ").build())
+                .build().validateCoHosting());
+        assertDoesNotThrow(() -> MongooseServerConfig.builder()
+                .addThread(plain).addThread(plain).build().validateCoHosting());
+    }
+
+    @Test
+    void failedBootCanStopAnOrdinaryMixedGroupThatNeverLaunched() {
+        var cfg = MongooseServerConfig.builder().shutdownTimeoutMillis(800).build();
+        var server = new MongooseServer(cfg);
+        var source = new RecordingSource();
+        source.setName("source");
+        server.registerWorkerService(EventFeedConfig.builder().instance(source).name("source")
+                .agent("mixed", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        var worker = new Worker();
+        server.registerWorkerService(new ServiceAgent<>("mixed", new SleepingMillisIdleStrategy(1),
+                new com.telamin.fluxtion.runtime.service.Service<>(worker, Worker.class, "worker"), worker));
+        var broken = new com.telamin.fluxtion.runtime.lifecycle.Lifecycle() {
+            public void init() { }
+            public void start() { throw new IllegalStateException("before launch"); }
+            public void stop() { }
+            public void tearDown() { }
+        };
+        server.registerService(new com.telamin.fluxtion.runtime.service.Service<>(broken,
+                com.telamin.fluxtion.runtime.lifecycle.Lifecycle.class, "broken"));
+        server.init();
+        assertThrows(Exception.class, server::start);
+        var result = server.shutdown();
+        assertTrue(result.complete(), result.toString());
+        assertTrue(source.workThreads.isEmpty());
+    }
+
+    @Test
+    void detachmentIsNotProofThatCloseReturned() throws Exception {
+        assertCloseBarrier(false);
+    }
+
+    @Test
+    void failedStartDoesNotUntrackASourceUntilCloseReturns() throws Exception {
+        assertCloseBarrier(true);
+    }
+
+    private void assertCloseBarrier(boolean failStart) throws Exception {
+        var entry = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var web = new RecordingSource() {
+            @Override public void onClose() {
+                entry.countDown();
+                try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                super.onClose();
+            }
+        };
+        web.setName("web");
+        var service = EventFeedConfig.builder().instance(web).name("web").broadcast(true)
+                .agent("web-agent", new SleepingMillisIdleStrategy(1)).build();
+        var cfg = MongooseServerConfig.builder().shutdownTimeoutMillis(800)
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("p", new EventProcessorConfig(new Recorder())).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build());
+        if (!failStart) cfg.addEventFeed(service);
+        var server = MongooseServer.bootServer(cfg.build(), r -> { });
+        try {
+            if (failStart) {
+                web.failStart = true;
+                server.registerWorkerService(service.toServiceAgent());
+            } else {
+                web.throwNext = new AgentTerminationException("detach");
+            }
+            assertTrue(entry.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(server.shutdown().complete());
+            assertEquals(0, web.stops.get());
+        } finally {
+            release.countDown();
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
+    void aMailboxRefusalDoesNotReserveTheCoHostName() throws Exception {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("p", new EventProcessorConfig(new ObjectEventHandlerNode() { })).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .build(), rec -> { });
+        var release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var field = MongooseServer.class.getDeclaredField("composingEventProcessorAgents");
+            field.setAccessible(true);
+            var groups = (java.util.Map<?, ?>) field.get(server);
+            var host = (com.telamin.mongoose.internal.ComposingEventProcessorAgentRunner) groups.get("pg");
+            var driver = host.group().control();
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            java.util.function.Consumer<Runnable> submit = action -> driver.send(
+                    new com.telamin.mongoose.control.ControlRequest(
+                            com.telamin.mongoose.control.ControlRequest.Kind.RUN, "occupy",
+                            com.telamin.mongoose.control.event.RunIntent::new, action));
+            submit.accept(() -> {
+                entered.countDown();
+                try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            var drained = new java.util.concurrent.CountDownLatch(driver.capacity());
+            for (int i = 0; i < driver.capacity(); ++i) submit.accept(drained::countDown);
+            var source = new RecordingSource();
+            source.setName("web");
+            var service = EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(service));
+            release.countDown();
+            assertTrue(drained.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            server.registerWorkerService(service);
+            await(() -> !source.workThreads.isEmpty(), "retry activated");
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void aRuntimeAttachRaisesTheServiceGaugeAfterActivation() throws Exception {
+        var cfg = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("p", new EventProcessorConfig(new ObjectEventHandlerNode() { })).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .build();
+        var monitoring = new com.telamin.mongoose.config.PerformanceMonitoringConfig();
+        monitoring.setEnabled(true);
+        cfg.setPerformanceMonitoring(monitoring);
+        var server = MongooseServer.bootServer(cfg, rec -> { });
+        try {
+            var source = new RecordingSource();
+            source.setName("web");
+            server.registerWorkerService(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            var counters = (com.telamin.mongoose.service.counters.MongooseCountersService)
+                    server.registeredServices().get(com.telamin.mongoose.service.counters.MongooseCountersService.SERVICE_NAME).instance();
+            await(() -> !source.workThreads.isEmpty(), "live co-host");
+            assertEquals(1, counters.counter("service.web.up").get());
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    @Test
     void aCoHostedStartFailureAtBootFailsTheBoot() {
         RecordingSource web = new RecordingSource();
         web.failStart = true;
@@ -349,6 +518,36 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void plainCoHostDrainsTheRemainingTurnsBeforeRemoval() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var source = new RecordingSource() {
+            @Override public int doWork() throws Exception {
+                if (first.compareAndSet(true, false)) {
+                    entered.countDown();
+                    release.await();
+                }
+                return super.doWork();
+            }
+        };
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        try {
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 0; i < 129; i++) source.offer("item" + i);
+            var stop = java.util.concurrent.CompletableFuture.supplyAsync(server::shutdown);
+            await(() -> !server.isStarted(), "shutdown admitted while the first turn is held");
+            release.countDown();
+            assertTrue(stop.get(5, java.util.concurrent.TimeUnit.SECONDS).complete());
+            assertEquals(java.util.stream.IntStream.range(0, 129).mapToObj(i -> "item" + i).toList(), EVENTS);
+            assertThrows(IllegalStateException.class, () -> source.offer("late"));
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
     void aBurstCannotSpinWaitingForItsOwnReader() throws Exception {
         var burst = new java.util.concurrent.atomic.AtomicBoolean();
         var web = new RecordingSource() {
@@ -376,6 +575,42 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void aPeerStillUsingTheWorkerSurvivesTheFiveSecondCloseInterrupt() {
+        var released = new java.util.concurrent.atomic.AtomicBoolean();
+        var early = new java.util.concurrent.atomic.AtomicBoolean();
+        var slow = new ObjectEventHandlerNode() {
+            @Override public void stop() {
+                long until = System.nanoTime() + 5_700_000_000L;
+                while (System.nanoTime() < until) {
+                    Thread.interrupted();
+                    java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+                }
+                released.set(true);
+            }
+        };
+        var config = MongooseServerConfig.builder().shutdownTimeoutMillis(10_000);
+        for (String name : List.of("free", "slow")) {
+            var worker = new org.agrona.concurrent.Agent() {
+                @Override public String roleName() { return name; }
+                @Override public int doWork() { return 0; }
+                @Override public void onClose() {
+                    if (!released.get() || Thread.currentThread().isInterrupted()) early.set(true);
+                }
+            };
+            config.addProcessorGroup(EventProcessorGroupConfig.builder().agentName(name)
+                    .put(name + "-p", new EventProcessorConfig(name.equals("free") ? new Recorder() : slow)).build())
+                    .addService(com.telamin.mongoose.config.ServiceConfig.builder().service(worker)
+                            .name(name + "-service").agent(name + "-worker", new SleepingMillisIdleStrategy(1)).build())
+                    .addThread(ThreadConfig.builder().agentName(name + "-worker").coHostProcessorGroup(name).build());
+        }
+        var server = MongooseServer.bootServer(config.build(), rec -> { });
+        var report = server.shutdownReport();
+        assertTrue(report.result().complete(), report.toString());
+        assertTrue(report.warnings().isEmpty(), report.toString());
+        assertFalse(early.get());
+    }
+
+    @Test
     void aWedgedPeerCannotKeepAnOtherwiseStoppedOwnerSpinning() {
         var release = new java.util.concurrent.atomic.AtomicBoolean();
         var stuck = new ObjectEventHandlerNode() {
@@ -399,7 +634,7 @@ class CoHostedServiceGroupTest {
             var stop = server.shutdown();
             assertFalse(stop.complete());
             assertEquals(List.of("stuck"), stop.groupsRunning());
-            assertTrue(stop.warnings().contains("free: peer release not confirmed"));
+            assertTrue(server.lastShutdownReport().warnings().contains("free: peer release not confirmed"));
         } finally {
             release.set(true);
             assertTrue(server.shutdown().complete());
@@ -419,7 +654,7 @@ class CoHostedServiceGroupTest {
         var result = server.shutdown();
         assertTrue(source.closed);
         assertTrue(result.complete());
-        assertEquals(List.of("web-agent: agent close failed"), result.warnings());
+        assertEquals(List.of("web-agent: agent close failed"), server.lastShutdownReport().warnings());
         assertEquals(result, server.shutdown());
     }
 
@@ -445,7 +680,7 @@ class CoHostedServiceGroupTest {
         var result = server.shutdown();
         assertTrue(other.closed);
         assertTrue(result.complete());
-        assertEquals(List.of("other-agent: agent close failed"), result.warnings());
+        assertEquals(List.of("other-agent: agent close failed"), server.lastShutdownReport().warnings());
         assertEquals(result, server.shutdown());
         assertEquals(1, stopped.get());
     }
@@ -459,7 +694,7 @@ class CoHostedServiceGroupTest {
         var result = server.shutdown();
         assertTrue(web.closed);
         assertTrue(result.complete(), "bounded delivery loss must not strand unrelated services");
-        assertEquals(List.of("web-agent: replies not confirmed flushed"), result.warnings());
+        assertEquals(List.of("web-agent: replies not confirmed flushed"), server.lastShutdownReport().warnings());
     }
 
     @Test
@@ -542,7 +777,7 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
-    void interruptedBootDoesNotLeaveAnUnfencedLateStarter() {
+    void cancelledBootDoesNotInterruptTheHostOrLeaveAnUnfencedLateStarter() {
         var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
         var interruptedAtClose = new java.util.concurrent.atomic.AtomicBoolean();
         var web = new AnsweringSource() {
@@ -553,7 +788,7 @@ class CoHostedServiceGroupTest {
             @Override public void start() {
                 if (!com.telamin.mongoose.control.AgentThreads.isAgentThread()) { super.start(); return; }
                 try {
-                    Thread.sleep(5_000);
+                    Thread.sleep(850); // outlast startup timeout, return within the shutdown deadline
                 } catch (InterruptedException cancelled) {
                     interrupted.set(true);
                     Thread.currentThread().interrupt(); // cooperative user code restores the interrupt
@@ -571,7 +806,7 @@ class CoHostedServiceGroupTest {
                 .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build())
                 .build();
         assertThrows(Exception.class, () -> MongooseServer.bootServer(config, rec -> { }));
-        assertTrue(interrupted.get());
+        assertFalse(interrupted.get(), "cancelling a co-host must not interrupt its processor thread");
         assertTrue(web.closed);
         assertFalse(interruptedAtClose.get(), "startup cancellation must not interrupt shared-thread cleanup");
         assertFalse(web.agentStarted);
@@ -680,7 +915,8 @@ class CoHostedServiceGroupTest {
             assertFalse(view.agentGroups().containsKey("web-agent"));
             assertEquals("pg", view.coHostedGroups().get("web-agent").processorGroup());
             assertFalse(view.coHostedGroups().get("web-agent").running());
-            web.offer("after-termination");
+            assertThrows(IllegalStateException.class, () -> web.offer("after-termination"));
+            assertThrows(IllegalStateException.class, () -> web.publishNow("after-termination"));
             other.offer("other-after-termination");
             await(() -> EVENTS.contains("other-after-termination"), "the processor group still handles other feeds");
             Thread.sleep(100);
@@ -706,7 +942,7 @@ class CoHostedServiceGroupTest {
 
     @Test
     void aHostThreadKilledByAnErrorStillClosesItsCoHostedGroupAtStopWithoutWaitingOutTheRemoval() throws Exception {
-        RecordingSource web = new RecordingSource();
+        var web = new AnsweringSource();
         MongooseServer server = boot(web, new InMemoryEventSource<>(), "pg");
         web.offer("x");
         await(() -> EVENTS.contains("x"), "event handled");
@@ -718,6 +954,7 @@ class CoHostedServiceGroupTest {
         server.stop();
         long ms = (System.nanoTime() - t0) / 1_000_000;
         assertTrue(web.closed, "closed by the dead group's cleanup");
+        assertTrue(server.lastShutdownReport().warnings().contains("web-agent: replies not confirmed flushed"));
         assertTrue(ms < 3_000, "the stop did not wait for a dead thread to remove the source: " + ms + " ms");
     }
 

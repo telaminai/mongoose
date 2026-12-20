@@ -13,8 +13,7 @@ import java.util.List;
  * A failed service stop is not automatically invoked again: its side effects are unknown. Such a failure remains
  * incomplete on later attempts, while other safely releasable resources can finish stopping.
  *
- * @param complete           shutdown finished; the server is STOPPED. Check warnings for close or delivery loss.
- * @param warnings           group names and outcomes, never application exception text; not counts of lost replies
+ * @param complete           everything stopped; the server is STOPPED
  * @param handedOff          the stop was called on one of the server's own threads and was handed to a stop thread;
  *                           its outcome is not known yet (use {@code awaitStopped})
  * @param blockedStartup     a startup, admission or shutdown-coordination step blocking this attempt, or null
@@ -25,7 +24,7 @@ import java.util.List;
  *                           typed, so an operator need not parse {@code groupsRunning}
  */
 public record StopResult(boolean complete, boolean handedOff, String blockedStartup, List<String> groupsRunning,
-                         List<String> servicesLeftRunning, List<HeldName> heldNames, List<String> warnings) {
+                         List<String> servicesLeftRunning, List<HeldName> heldNames) {
 
     /**
      * A processor name the server still holds after a stop because its owner cannot release it.
@@ -38,16 +37,6 @@ public record StopResult(boolean complete, boolean handedOff, String blockedStar
         groupsRunning = groupsRunning == null ? List.of() : List.copyOf(groupsRunning);
         servicesLeftRunning = servicesLeftRunning == null ? List.of() : List.copyOf(servicesLeftRunning);
         heldNames = heldNames == null ? List.of() : List.copyOf(heldNames);
-        warnings = warnings == null ? List.of() : List.copyOf(warnings);
-    }
-
-    public StopResult(boolean complete, boolean handedOff, String blockedStartup, List<String> groupsRunning,
-                      List<String> servicesLeftRunning, List<HeldName> heldNames) {
-        this(complete, handedOff, blockedStartup, groupsRunning, servicesLeftRunning, heldNames, List.of());
-    }
-
-    StopResult withWarnings(List<String> warnings) {
-        return new StopResult(complete, handedOff, blockedStartup, groupsRunning, servicesLeftRunning, heldNames, warnings);
     }
 
     /** The pre-#77 shape: no held names. */
@@ -58,7 +47,7 @@ public record StopResult(boolean complete, boolean handedOff, String blockedStar
 
     /** This result with {@code names} held. */
     public StopResult withHeldNames(List<HeldName> names) {
-        return new StopResult(complete, handedOff, blockedStartup, groupsRunning, servicesLeftRunning, names, warnings);
+        return new StopResult(complete, handedOff, blockedStartup, groupsRunning, servicesLeftRunning, names);
     }
 
     /**

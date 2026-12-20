@@ -195,6 +195,10 @@ public class EventFlowManager {
         finishDrainingSources();
     }
 
+    private final java.util.Set<String> stopWarnings = ConcurrentHashMap.newKeySet();
+
+    public void collectStopWarnings(java.util.Collection<String> out) { out.addAll(stopWarnings); }
+
     private volatile boolean deferredStops;
     private final AtomicBoolean finishingDrains = new AtomicBoolean();
 
@@ -239,11 +243,13 @@ public class EventFlowManager {
         try {
             source.stop();
         } catch (Throwable t) {
+            stopWarnings.add("event source stop failed");
             LOG.log(Level.WARNING, "event source " + source + " failed to stop", t);
         }
         try {
             source.tearDown();
         } catch (Throwable t) {
+            stopWarnings.add("event source teardown failed");
             LOG.log(Level.WARNING, "event source " + source + " failed to tear down", t);
         }
     }
@@ -591,8 +597,8 @@ public class EventFlowManager {
                         eventSource));
 
         EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) eventSourceQueuePublisher.queuePublisher();
-        if (com.telamin.mongoose.control.AgentThreads.isProcessorThread()) {
-            queuePublisher.sharedOwner(Thread.currentThread());
+        if (eventSourceQueuePublisher.eventSource() != eventSource) {
+            throw new IllegalStateException("feed name still belongs to another source: " + sourceName);
         }
         FeedOverloadSettings overload = overloadByFeed.get(sourceName);
         if (overload != null) {
@@ -606,6 +612,22 @@ public class EventFlowManager {
         }
         eventSource.setEventToQueuePublisher(queuePublisher);
         return queuePublisher;
+    }
+
+    /** An empty input buffer alone is insufficient while cached PAUSE items are pending. */
+    public boolean flushPending(java.util.List<com.telamin.fluxtion.runtime.service.Service<?>> services) {
+        for (var service : services) {
+            var entry = eventSourceToQueueMap.get(new EventSourceKey<>(service.serviceName()));
+            if (entry != null && entry.eventSource() == service.instance() && !entry.queuePublisher().flushPaused()) return false;
+        }
+        return true;
+    }
+
+    /** Called on the actual host during activation, after service injection. */
+    public void bindSharedOwner(Object source) {
+        eventSourceToQueueMap.forEach((key, entry) -> {
+            if (entry.eventSource() == source) entry.queuePublisher().sharedOwner(Thread.currentThread());
+        });
     }
 
     public void registerEventMapperFactory(Supplier<EventToInvokeStrategy> eventMapper, CallBackType type) {
