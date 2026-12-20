@@ -208,6 +208,7 @@ class ShutdownStormStressTest {
                 .addEventFeed(EventFeedConfig.builder().instance(feed).name("storm-feed").broadcast(true)
                         .agent("storm-feed-agent", new BackoffIdleStrategy()).build());
         int groups = 2 + random.nextInt(2);
+        if (StressSupport.COHOST) builder.addThread(StressSupport.host("storm-feed-agent", "storm-g0"));
         List<StormProcessor> processors = new ArrayList<>();
         for (int g = 0; g < groups; g++) {
             EventProcessorGroupConfig.Builder group = EventProcessorGroupConfig.builder().agentName("storm-g" + g)
@@ -222,6 +223,7 @@ class ShutdownStormStressTest {
             builder.addProcessorGroup(group.build());
         }
         MongooseServer server = MongooseServer.bootServer(builder.build(), rec -> { });
+        if (StressSupport.COHOST) StressSupport.checkHost(server, "storm-feed-agent", "storm-g0");
         AtomicBoolean loading = new AtomicBoolean(true);
         List<Thread> actors = new ArrayList<>();
         try {

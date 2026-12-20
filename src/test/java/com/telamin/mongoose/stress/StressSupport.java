@@ -61,6 +61,20 @@ final class StressSupport {
         }
     }
 
+    static final boolean COHOST = Boolean.getBoolean("mongoose.stress.cohost");
+
+    static com.telamin.mongoose.config.ThreadConfig host(String source, String group) {
+        return com.telamin.mongoose.config.ThreadConfig.builder()
+                .agentName(source).coHostProcessorGroup(group).build();
+    }
+
+    static void checkHost(MongooseServer server, String source, String group) {
+        var owner = groups(server).get(group);
+        if (owner == null || !owner.runsCoHost(source)) {
+            throw new AssertionError(source + " not co-hosted on " + group);
+        }
+    }
+
     /** Names of live threads, sorted. */
     static List<String> liveThreads() {
         List<String> out = new ArrayList<>();
