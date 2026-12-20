@@ -1106,6 +1106,19 @@ public class EventToQueuePublisher<T> {
         }
     }
 
+    // A new reader cannot drain until all its bindings are installed. Give these follow-up
+    // changes the same priority as addTargetQueue, even with a continuously full queue.
+    private void bindSubscriber(Runnable change) {
+        subscriberChangesWaiting.incrementAndGet();
+        try {
+            synchronized (publishLock) {
+                change.run();
+            }
+        } finally {
+            subscriberChangesWaiting.decrementAndGet();
+        }
+    }
+
     /** Attach the M3 counters and, in RECORD mode, the drop marks to the binding named {@code queueName}. */
     void bindOverloadExtras(String queueName, MongooseCounter refusals, MongooseCounter blocks,
                             MongooseCounter blockedNanos, MongooseCounter blockedMaxNanos, DropMarks marks) {
