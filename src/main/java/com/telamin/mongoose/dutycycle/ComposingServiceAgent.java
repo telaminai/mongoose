@@ -172,7 +172,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      *
      * @return false when the wait ran out
      */
-    public boolean stopAdmitting(long timeoutMillis) throws InterruptedException {
+    public boolean stopAdmitting(long timeoutMillis, java.util.function.BooleanSupplier stillRun) throws InterruptedException {
         var done = new java.util.concurrent.CountDownLatch(1);
         onAgentThread.add(() -> {
             try {
@@ -189,7 +189,21 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 done.countDown();
             }
         });
-        return done.await(Math.max(0, timeoutMillis), java.util.concurrent.TimeUnit.MILLISECONDS);
+        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeoutMillis));
+        while (!done.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            if (!stillRun.getAsBoolean()) return true;      // nothing runs it any more: its close or cleanup closes it
+            if (System.nanoTime() - end >= 0) return false;
+        }
+        return true;
+    }
+
+    /** On this group's thread: true when every hosted {@link com.telamin.mongoose.service.DrainingEventSource} reports drained. */
+    public boolean drainingSourcesDrained() {
+        for (ServiceAgent<?> agent : hostedAgents) {
+            if (agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource s
+                    && !s.drained()) return false;
+        }
+        return true;
     }
 
     @Override

@@ -99,12 +99,25 @@ class CoHostedServiceGroupTest {
         final java.util.concurrent.atomic.AtomicInteger answered = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger answeredAfterStopAdmitting = new java.util.concurrent.atomic.AtomicInteger();
         final List<String> problems = new CopyOnWriteArrayList<>();
+        /** Answers are buffered and written only in the source's own duty cycle, as a socket write may be partial. */
+        final java.util.concurrent.atomic.AtomicInteger unwritten = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger written = new java.util.concurrent.atomic.AtomicInteger();
 
         @Override public void stopAdmitting() { stoppedAdmittingOn = Thread.currentThread(); }
+
+        @Override public boolean drained() { return unwritten.get() == 0; }
+
+        @Override public int doWork() throws Exception {
+            int n = unwritten.getAndSet(0);
+            if (n > 0 && closed) problems.add("wrote after the source closed");
+            written.addAndGet(n);
+            return n + super.doWork();
+        }
 
         void answer() {
             if (closed) problems.add("answered after the source closed");
             answered.incrementAndGet();
+            unwritten.incrementAndGet();
             if (stoppedAdmittingOn != null) answeredAfterStopAdmitting.incrementAndGet();
         }
     }
@@ -112,6 +125,9 @@ class CoHostedServiceGroupTest {
     /** Answers every event through the co-hosted source, slowly enough that the stop overtakes it. */
     public static final class Answerer extends ObjectEventHandlerNode {
         @Override public void start() { getContext().subscribeToNamedFeed("web"); }
+
+        /** A last message as the processor stops (a goodbye, a final status): only a flush after the stop writes it. */
+        @Override public void stop() { AnsweringSource.current.answer(); }
 
         @Override protected boolean handleEvent(Object event) {
             if (!(event instanceof String)) return false;
@@ -223,6 +239,15 @@ class CoHostedServiceGroupTest {
 
     @Test
     void aDrainingSourceStopsAdmittingOnItsHostThreadAndAnswersEverythingQueuedBeforeItCloses() throws Exception {
+        drainAtStop(true);
+    }
+
+    @Test
+    void aDrainingSourceOnAThreadOfItsOwnAlsoStopsAdmittingAndAnswersEverythingQueued() throws Exception {
+        drainAtStop(false);
+    }
+
+    private void drainAtStop(boolean coHosted) throws Exception {
         AnsweringSource web = new AnsweringSource();
         AnsweringSource.current = web;
         web.setName("web");
@@ -232,17 +257,25 @@ class CoHostedServiceGroupTest {
                         .put("answerer", new EventProcessorConfig(new Answerer())).build())
                 .addEventFeed(EventFeedConfig.builder().instance(web).name("web").broadcast(true)
                         .agent("web-agent", new SleepingMillisIdleStrategy(1)).build())
-                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup(coHosted ? "pg" : null).build())
                 .build();
         MongooseServer server = MongooseServer.bootServer(config, rec -> { });
-        int requests = 200;     // more than one turn's reads (64), each 3 ms: the stop arrives mid-backlog
+        // the source publishes them all at once; the processor reads at most 64 per turn at 3 ms each, so the backlog
+        // in its queue lasts about 1.2 s and the stop arrives in the middle of it
+        int requests = 400;
         for (int i = 0; i < requests; i++) web.offer("request-" + i);
         await(() -> web.answered.get() > 0, "the first answer");
         server.stop();
-        assertEquals(requests, web.answered.get(), "every admitted request answered before the source closed");
+        assertEquals(requests + 1, web.answered.get(), "every admitted request, and the stop's message, answered");
+        assertEquals(requests + 1, web.written.get(), "every answer written by the source before it closed");
         assertTrue(web.closed, "the source closed with its host group");
         assertEquals(List.of(), web.problems);
-        assertSame(HANDLER_THREADS.get(0), web.stoppedAdmittingOn, "told to stop admitting on its host's thread");
+        if (coHosted) {
+            assertSame(HANDLER_THREADS.get(0), web.stoppedAdmittingOn, "told to stop admitting on its host's thread");
+        } else {
+            assertTrue(web.workThreads.contains(web.stoppedAdmittingOn) && web.stoppedAdmittingOn != HANDLER_THREADS.get(0),
+                    "told to stop admitting on its own thread: " + web.stoppedAdmittingOn);
+        }
         assertTrue(web.answeredAfterStopAdmitting.get() > 0,
                 "some answers were written after it stopped admitting, during the drain: " + web.answeredAfterStopAdmitting);
     }

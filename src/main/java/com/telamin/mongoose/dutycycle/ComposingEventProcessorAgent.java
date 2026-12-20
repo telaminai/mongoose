@@ -870,7 +870,11 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     }
 
     /** @return the close failure, or null */
+    /** At most this long, a co-hosted draining source is run after the processors stopped, to write what it answered. */
+    static final long DRAIN_FLUSH_MILLIS = 1_000;
+
     private String closeCoHostGroup(ComposingServiceAgent group, String abnormal) {
+        if (abnormal == null && group.hostsDrainingSource()) flushDrainingSources(group);
         try {
             group.onClose();
             return null;
@@ -882,6 +886,26 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             return String.valueOf(closeFailure);
         } finally {
             if (abnormal != null) group.terminated();     // its services' up gauges drop at once
+        }
+    }
+
+    /** On the agent thread, its processors stopped: run the group's duty cycle until its draining sources report drained. */
+    private void flushDrainingSources(ComposingServiceAgent group) {
+        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(DRAIN_FLUSH_MILLIS);
+        try {
+            while (!group.drainingSourcesDrained()) {
+                if (System.nanoTime() - end >= 0) {
+                    log.warning("co-hosted service group '" + group.roleName() + "' not drained after "
+                            + DRAIN_FLUSH_MILLIS + "ms: closing it");
+                    return;
+                }
+                if (group.doWork() == 0) Thread.onSpinWait();
+            }
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failed) {
+            log.log(java.util.logging.Level.WARNING, "co-hosted service group '" + group.roleName()
+                    + "' failed while draining: closing it", failed);
         }
     }
 

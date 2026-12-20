@@ -1787,11 +1787,8 @@ public class MongooseServer implements MongooseServerController {
                     // never process the removal; the group's close or cleanup closes it
                     if (!host.group().runsCoHost(name)) return true;
                     // a source that answers during the drain stops admitting now and stays until its host closes
-                    long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-                    if (group.hostsDrainingSource() && !group.stopAdmitting(timeoutMillis)) return false;
-                    long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - System.nanoTime()));
-                    return group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
-                            && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
+                    return removeEventSourcesForDrain(group, timeoutMillis,
+                            () -> hostThread.isAlive() && host.group().runsCoHost(name));
                 }
             });
         });
@@ -2741,18 +2738,37 @@ public class MongooseServer implements MongooseServerController {
 
                     @Override
                     public boolean hostsOnlyEventSources() {
-                        return eventSourceAgentGroups.contains(k) && !nonEventSourceAgentGroups.contains(k);
+                        // a draining source is never closed with a feed-only group before the drain: it stops admitting
+                        return eventSourceAgentGroups.contains(k) && !nonEventSourceAgentGroups.contains(k)
+                                && !cws.group().hostsDrainingSource();
                     }
 
                     @Override
                     public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
-                        return cws.group().removeHostedAgents(
-                                agent -> agent.exportedService().instance() instanceof EventSource, timeoutMillis);
+                        return removeEventSourcesForDrain(cws.group(), timeoutMillis, () -> {
+                            Thread t = cws.groupRunner().thread();
+                            return t != null && t != AgentRunner.TOMBSTONE && t.isAlive();
+                        });
                     }
                 });
             }
         });
         return map;
+    }
+
+    /**
+     * Before the shutdown drain: each {@link com.telamin.mongoose.service.DrainingEventSource} in the group stops
+     * admitting (on the group's thread, at most half the bound) and stays; every other event source is removed, with
+     * the time left, whatever the first step returned.
+     */
+    private static boolean removeEventSourcesForDrain(ComposingServiceAgent group, long timeoutMillis,
+                                                      java.util.function.BooleanSupplier stillRun) throws InterruptedException {
+        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        boolean stopped = !group.hostsDrainingSource() || group.stopAdmitting(timeoutMillis / 2, stillRun);
+        long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - System.nanoTime()));
+        boolean removed = group.removeHostedAgents(agent -> agent.exportedService().instance() instanceof EventSource
+                && !(agent.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource), left);
+        return stopped && removed;
     }
 
     /**
