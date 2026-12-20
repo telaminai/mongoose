@@ -85,7 +85,11 @@ class CoHostedServiceGroupTest {
     /** In another processor group: records whether the co-hosted worker was still open when it stopped. */
     public static final class Stopper extends ObjectEventHandlerNode {
         static volatile Boolean workerOpenAtStop;
-        @Override public void stop() { workerOpenAtStop = !Worker.closed; }
+        @Override public void stop() {
+            // long enough that a co-hosting group closed in parallel would certainly have closed the worker by now
+            try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            workerOpenAtStop = !Worker.closed;
+        }
     }
 
     @BeforeEach
