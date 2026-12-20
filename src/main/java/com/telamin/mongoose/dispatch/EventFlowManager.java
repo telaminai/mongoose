@@ -666,6 +666,10 @@ public class EventFlowManager {
     /** An empty input buffer alone is insufficient while cached PAUSE items are pending. */
     public boolean flushPending(java.util.List<com.telamin.fluxtion.runtime.service.Service<?>> services) {
         for (var service : services) {
+            // An unrelated replayable source can legitimately have no reader. Do not
+            // demand a consumer or advance its unacknowledged position during removal.
+            if (!(service.instance() instanceof com.telamin.mongoose.service.DrainingEventSource)
+                    && !(service.instance() instanceof com.telamin.mongoose.connector.memory.InMemoryEventSource<?>)) continue;
             var entry = eventSourceToQueueMap.get(new EventSourceKey<>(service.serviceName()));
             if (entry != null && entry.eventSource() == service.instance() && !entry.queuePublisher().flushPaused()) return false;
         }

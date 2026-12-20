@@ -974,6 +974,51 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void removalDeadlineAppliesInsideAnAlreadyRunningTurn() throws Exception {
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var group = new ComposingServiceAgent("sources", flow, null,
+                new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("pg");
+        var feed = new RecordingSource() {
+            void initPublisher() {
+                setEventFlowManager(flow, "web");
+                output.setDataMapper(item -> {
+                    group.requestSourceRemoval(System.nanoTime());
+                    return item;
+                });
+            }
+        };
+        feed.setName("web");
+        group.registerServer(EventFeedConfig.builder().name("web").instance(feed)
+                .agent("sources", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        feed.bindSharedOwner(Thread.currentThread());
+        feed.initPublisher();
+        feed.start();
+        feed.startComplete();
+        feed.offer("already claimed");
+        feed.offer("next");
+        assertEquals(1, feed.doWork());
+        group.onClose();
+        assertEquals(1, feed.discardedCount());
+    }
+
+    @Test
+    void unrelatedCachedPositionDoesNotPreventStagingRemoval() {
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var file = new com.telamin.mongoose.connector.file.FileEventSource();
+        var publisher = flow.registerEventSource("file", file);
+        publisher.setCacheEventLog(true);
+        publisher.acknowledgeWith(new com.telamin.mongoose.service.delivery.SourceCommitter<Long>() {
+            @Override public void acknowledged(long sequence, Long position) { fail("unprocessed"); }
+        });
+        publisher.cache("unread", 1L);
+        publisher.startComplete();
+        assertFalse(publisher.flushPaused(), "unsubscribed position is still pending");
+        assertTrue(flow.flushPending(List.of(new com.telamin.fluxtion.runtime.service.Service<>(file, "file"))));
+        assertFalse(publisher.flushPaused(), "the position was not acknowledged");
+    }
+
+    @Test
     void removalMustNotLeaveALiveAgentOnTheReplacementPublisher() throws Exception {
         var web = new RecordingSource();
         var server = boot(web, new RecordingSource(), "pg");

@@ -263,7 +263,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     public void requestSourceRemoval(long deadline) {
         // The first request owns the publication budget, even after a failed strict fence.
-        if (removal == null) publishUntil = deadline;
+        if (removal == null) {
+            publishUntil = deadline;
+            // The owner might still be in a 64-item turn. Only it polls or releases items.
+            for (var input : staged) {
+                if (!(input.memory() instanceof DrainingEventSource)) input.memory().fenceForDrain(deadline);
+            }
+        }
         if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
             removal = new java.util.concurrent.CompletableFuture<>();
         }

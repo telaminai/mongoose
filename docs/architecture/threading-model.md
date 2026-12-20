@@ -77,13 +77,14 @@ non-null input. Never release a pooled reference again after a successful transf
 
 At shutdown a running **plain co-hosted** `InMemoryEventSource` rejects new input and
 uses the first half of the shared removal budget to publish staged items, up to 64
-per turn. At the cutoff it discards the remainder. A retry does not extend this
+per turn. An item already claimed may finish; the cutoff is checked before the
+next poll, including mid-turn. At the cutoff it discards the remainder. A retry does not extend this
 deadline. Cleanup releases one reference per pooled input using
 the same envelope rules as the queue reader. Items already sent to processor queues
 follow the normal drain. A source implementing `DrainingEventSource` instead fences
 its producers and continues processing staged input until `inputDrained()`; response
 flushing is a separate step. This strict contract starts with successful agent
-activation. An in-memory co-host whose activation fails or is cancelled has no
+and group activation. An in-memory co-host whose group fails or is cancelled has no
 drain actor: fence and release its staged input, count it, and report the loss.
 The server cannot see inside an arbitrary source.
 

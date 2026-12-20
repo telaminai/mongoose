@@ -66,7 +66,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     private volatile long cutoff = -1;
     private volatile boolean discarding;
     private long publishUntil;
-    private boolean timedDrain;
+    private volatile boolean timedDrain;
     private final java.util.concurrent.atomic.AtomicLong discarded = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong discardReleaseFailures = new java.util.concurrent.atomic.AtomicLong();
 
@@ -92,7 +92,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     public final long discardReleaseFailures() { return discardReleaseFailures.get(); }
 
-    /** Active owner only. Stop accepting now, but allow bounded turns of already staged work. */
+    /** Stop accepting now. Publish the fixed cutoff to a shared owner already inside a turn. */
     public final void fenceForDrain(long deadline) {
         if (!(this instanceof DrainingEventSource) && !timedDrain) {
             publishUntil = deadline;
@@ -255,8 +255,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         T item;
         // Standalone and manually pumped sources retain the drain-to-empty contract.
         int limit = sharedOwner == null ? Integer.MAX_VALUE : MAX_PER_TURN;
-        boolean draining = timedDrain;
-        while (count < limit && (!draining || System.nanoTime() - publishUntil < 0)
+        while (count < limit && (limit == Integer.MAX_VALUE || !timedDrain || System.nanoTime() - publishUntil < 0)
                 && (item = pending.poll()) != null) {
             try {
                 if (publishToQueue) {
