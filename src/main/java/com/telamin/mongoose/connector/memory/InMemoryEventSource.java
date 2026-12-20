@@ -7,6 +7,8 @@ package com.telamin.mongoose.connector.memory;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.mongoose.dispatch.EventToQueuePublisher;
+import com.telamin.mongoose.internal.QueuePayload;
+import com.telamin.mongoose.service.DrainingEventSource;
 import com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService;
 import lombok.Getter;
 import lombok.Setter;
@@ -62,15 +64,59 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     private volatile Thread sharedOwner;
     private volatile long cutoff = -1;
+    private volatile boolean discarding;
+    private final java.util.concurrent.atomic.AtomicLong discarded = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong discardReleaseFailures = new java.util.concurrent.atomic.AtomicLong();
 
     /** Bound explicitly by the hosting service, never inferred from an arbitrary caller's thread. */
     public final void bindSharedOwner(Thread owner) {
         sharedOwner = java.util.Objects.requireNonNull(owner);
     }
 
-    /** Linearize the cutoff with admission, including offers between the counter and queue writes. */
+    /** Close admission before cleanup. Never hold the gate over mapping, reset or other user code. */
     public final void fenceInput() {
-        if (cutoff < 0) cutoff = accepted.getAndSet(Long.MIN_VALUE);
+        synchronized (pending) {
+            if (cutoff < 0) cutoff = accepted.getAndSet(Long.MIN_VALUE);
+        }
+    }
+
+    /** Observations are independent; use after owner shutdown for final accounting. */
+    public final long acceptedCount() { return admitted(); }
+    public final long admissionCutoff() { return cutoff; }
+    public final long publishedCount() { return published.get(); }
+
+    /** Staged inputs discarded without dispatch. Not a count of per-subscriber drops. */
+    public final long discardedCount() { return discarded.get(); }
+
+    public final long discardReleaseFailures() { return discardReleaseFailures.get(); }
+
+    /** Fence the whole group before a reset hook can re-enter a sibling feed. */
+    public final void fenceForShutdown() {
+        if (!(this instanceof DrainingEventSource)) discarding = true;
+        fenceInput();
+    }
+
+    /** Owner shutdown only. Every successful poll transfers exactly one input reference to cleanup. */
+    public final void discardStaged(int limit) {
+        if (cutoff < 0 || this instanceof DrainingEventSource) return;
+        discarding = true;
+        for (int i = 0; i < limit; i++) {
+            T item = pending.poll();
+            if (item == null) break;
+            try {
+                var tracker = QueuePayload.trackerOf(item);
+                if (tracker != null) tracker.releaseReference();
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable failure) {
+                // A throwing release may already have returned the object. Do not retry it.
+                if (discardReleaseFailures.incrementAndGet() == 1) {
+                    log.log(java.util.logging.Level.WARNING, "staged reference release failed", failure);
+                }
+            } finally {
+                discarded.incrementAndGet();
+            }
+        }
     }
 
     private long admitted() {
@@ -123,17 +169,30 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         publishToQueue = true;
     }
 
-    /**
-     * Offer an event into this source. Thread-safe.
-     * Items are queued and dispatched on the agent thread via doWork to
-     * honor back-pressure and lifecycle semantics similar to file source.
-     */
+    /** As {@link #tryOffer}, throwing on a fenced non-null offer. Null remains a no-op. */
     public void offer(T item) {
-        if (item == null) {
-            return;
+        if (item != null && !tryOffer(item)) throw new IllegalStateException("feed has stopped admitting input");
+    }
+
+    /**
+     * Transfer one input reference on success. False for null or after the admission fence;
+     * ownership stays with the caller on refusal. Acceptance is not a delivery receipt.
+     */
+    public final boolean tryOffer(T item) {
+        if (item == null) return false;
+        // Shared owners bind before going live. Serialize pre-start and shared offers with the
+        // cutoff so even a terminal close cannot overlook an accepted but not yet linked item.
+        if (!publishToQueue || sharedOwner != null) {
+            synchronized (pending) {
+                return enqueue(item);
+            }
         }
-        admit();
-        pending.offer(item);
+        return enqueue(item);
+    }
+
+    private boolean enqueue(T item) {
+        if (accepted.incrementAndGet() < 0) return false;
+        return pending.offer(item);
     }
 
     /** A handler pipe can have many producers; a shared source has only one dispatch owner. */
@@ -164,11 +223,17 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     /** For draining subclasses after they have fenced producers. Includes an offer still being enqueued. */
     public boolean inputDrained() {
-        return published.get() == admitted();
+        return stagingEmpty();
+    }
+
+    /** Non-overridable staging check, independent of any additional application drain. */
+    public final boolean stagingEmpty() {
+        return published.get() + discarded.get() == admitted();
     }
 
     @Override
     public int doWork() throws Exception {
+        if (discarding) return 0;
         int count = 0;
         T item;
         // Standalone and manually pumped sources retain the drain-to-empty contract.

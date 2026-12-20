@@ -200,7 +200,12 @@ class ShutdownStormStressTest {
         boolean hangStop = random.nextInt(3) == 0;
         boolean hangService = random.nextInt(3) == 0;
         CountDownLatch release = new CountDownLatch(1);
-        InMemoryEventSource<Object> feed = new InMemoryEventSource<>();
+        var feed = new InMemoryEventSource<Object>() {
+            String counts() {
+                return "accepted=" + acceptedCount() + " cutoff=" + admissionCutoff() + " published=" + publishedCount()
+                        + " discarded=" + discardedCount() + " queueDrops=" + output.droppedCount();
+            }
+        };
         feed.setName("storm-feed");
         MongooseServerConfig.Builder builder = MongooseServerConfig.builder()
                 .shutdownTimeoutMillis(timeout)
@@ -236,7 +241,8 @@ class ShutdownStormStressTest {
             Thread feeder = new Thread(() -> {
                 long seq = 0;
                 while (loading.get()) {
-                    feed.offer("tick-" + seq++);
+                    if (!feed.tryOffer("tick-" + seq)) break; // fenced, no reference transferred
+                    seq++;
                     if (seq % 64 == 0) Thread.onSpinWait();
                     if (seq % 4096 == 0) ChaosWorkload.sleep(1);
                 }
@@ -296,6 +302,7 @@ class ShutdownStormStressTest {
             long t0 = System.nanoTime();
             StopResult first = server.shutdown();
             long firstMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            String firstCounts = feed.counts();
             loading.set(false);
             if (firstMillis > timeout + MARGIN_MILLIS) {
                 failures.add("cycle " + index + ": shutdown took " + firstMillis + " ms, deadline " + timeout + " ms");
@@ -327,7 +334,13 @@ class ShutdownStormStressTest {
                 long r0 = System.nanoTime();
                 resumed = server.shutdown();
                 resumedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - r0);
-                if (!resumed.complete()) failures.add("cycle " + index + ": the resumed stop did not complete: " + resumed);
+                if (!resumed.complete()) {
+                    failures.add("cycle " + index + ": the resumed stop did not complete: " + resumed
+                            + " " + feed.counts() + " first=" + first + " " + firstCounts
+                            + " race=" + race + " hangStop=" + hangStop + " report=" + server.lastShutdownReport());
+                    Thread.getAllStackTraces().forEach((thread, trace) ->
+                            System.err.println(thread + " " + java.util.Arrays.toString(trace)));
+                }
                 if (resumedMillis > timeout + MARGIN_MILLIS) {
                     failures.add("cycle " + index + ": the resumed stop took " + resumedMillis + " ms, deadline " + timeout);
                 }
@@ -342,6 +355,11 @@ class ShutdownStormStressTest {
                     failures.add("cycle " + index + ": racing shutdown exceeded its deadline: " + raceMillis.get());
             }
             feeder.join(5_000);
+            if (StressSupport.COHOST) {
+                System.out.println("staging " + index + ": " + feed.counts());
+                if (feed.admissionCutoff() < 0 || feed.publishedCount() + feed.discardedCount() != feed.acceptedCount()
+                        || feed.discardReleaseFailures() != 0) failures.add("cycle " + index + ": " + feed.counts());
+            }
             admin.join(35_000);
             if (admin.isAlive()) failures.add("cycle " + index + ": the admin thread hung in a control call");
             if (adminFailure.get() != null) failures.add("cycle " + index + ": a control reply never came: " + adminFailure.get());

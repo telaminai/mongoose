@@ -312,7 +312,16 @@ public final class LifecycleManager {
     /** Never-started groups still need terminal replies; close them on tracked helpers within the same deadline. */
     public synchronized com.telamin.mongoose.StopResult closeBeforeStart(
             ConcurrentHashMap<String, ? extends GroupRunner> groups, Map<String, Service<?>> removedServices, long deadline) {
+        return closeBeforeStart(groups, removedServices, deadline, java.util.Map.of());
+    }
+
+    public synchronized com.telamin.mongoose.StopResult closeBeforeStart(
+            ConcurrentHashMap<String, ? extends GroupRunner> groups, Map<String, Service<?>> removedServices,
+            long deadline, Map<String, com.telamin.mongoose.dutycycle.ComposingServiceAgent> guests) {
         java.util.List<String> running = closeAll("unstarted processor agent", "processor:", groups, deadline);
+        guests.forEach((name, owner) -> {
+            if (!releaseUnstarted(name, owner, deadline)) running.add(name);
+        });
         if (!running.isEmpty()) {
             return com.telamin.mongoose.StopResult.incomplete(null, running, servicesNotStopped(removedServices));
         }
@@ -391,7 +400,12 @@ public final class LifecycleManager {
             feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
             pendingRemoval.forEach((name, group) -> {
                 try {
-                    if (group.removeEventSources(remainingMillis(feedDeadline))) progress.sourcesRemoved.add(name);
+                    boolean removed = group.removeEventSources(remainingMillis(feedDeadline));
+                    if (removed && group.coHosted()
+                            && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
+                        removed = releaseUnstarted(name, owner, feedDeadline);
+                    }
+                    if (removed) progress.sourcesRemoved.add(name);
                     else unfenced.add(name);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -506,6 +520,19 @@ public final class LifecycleManager {
         }
         progress.complete = true;
         return com.telamin.mongoose.StopResult.completed();
+    }
+
+    // No owner will call onClose for an attachment cancelled before activation.
+    // Rejoin the same cleanup on retry: a pooled reset hook can block.
+    private boolean releaseUnstarted(String name, com.telamin.mongoose.dutycycle.ComposingServiceAgent owner, long deadline) {
+        String key = "staging:" + name;
+        if (!owner.unstartedStaging() || progress.closed.contains(key)) return true;
+        Thread cleanup = progress.helpers.computeIfAbsent(key,
+                k -> helper(owner::discardUnstartedStaging, "mongoose-stop-staging-" + name));
+        if (!join(cleanup, deadline)) return false;
+        progress.helpers.remove(key);
+        progress.closed.add(key);
+        return true;
     }
 
     private boolean stopFeeds(EventFlowManager flowManager, long deadline) {

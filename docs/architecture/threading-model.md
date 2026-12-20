@@ -70,9 +70,17 @@ A shared thread still dispatches through the normal event queue. Keep turns fini
 wait synchronously for the processor, another co-host or a reply that needs this thread.
 An in-memory co-host publishes up to 64 items per turn. Use `offer` across threads;
 a handler pipe automatically queues a foreign publisher's value for its owner.
-Direct `publishNow` is owner-only when shared. After the admission fence, a new in-memory
-offer fails. A custom draining source must fence all producers and report input drained
-only when no staged input remains. The server cannot see inside an arbitrary source.
+Direct `publishNow` is owner-only when shared. A successful `tryOffer(item)` transfers
+one input reference, not a guarantee of delivery. It returns false after the fence or
+for null. On refusal the caller still owns the item. `offer` throws for a fenced
+non-null input. Never release a pooled reference again after a successful transfer.
+
+At shutdown a **plain co-hosted** `InMemoryEventSource` rejects new input and discards
+items still in its staging queue. Cleanup releases one reference per pooled input using
+the same envelope rules as the queue reader. Items already sent to processor queues
+follow the normal drain. A source implementing `DrainingEventSource` instead fences
+its producers and continues processing staged input until `inputDrained()`; response
+flushing is a separate step. The server cannot see inside an arbitrary source.
 
 Co-hosted workers close with their processor group, **before** standalone workers.
 Do not call a co-host from a standalone worker during shutdown. A fatal owner failure

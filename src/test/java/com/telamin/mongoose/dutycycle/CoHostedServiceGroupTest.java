@@ -386,6 +386,46 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void shutdownCleansStagingEvenIfAttachmentNeverRan() throws Exception {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(400)
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("p", new EventProcessorConfig(new ObjectEventHandlerNode() { })).build())
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build())
+                .build(), rec -> { });
+        var release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var field = MongooseServer.class.getDeclaredField("composingEventProcessorAgents");
+            field.setAccessible(true);
+            var groups = (java.util.Map<?, ?>) field.get(server);
+            var host = (com.telamin.mongoose.internal.ComposingEventProcessorAgentRunner) groups.get("pg");
+            var driver = host.group().control();
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            java.util.function.Consumer<Runnable> submit = action -> driver.send(
+                    new com.telamin.mongoose.control.ControlRequest(
+                            com.telamin.mongoose.control.ControlRequest.Kind.RUN, "occupy",
+                            com.telamin.mongoose.control.event.RunIntent::new, action));
+            submit.accept(() -> {
+                entered.countDown();
+                try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            var source = new RecordingSource();
+            source.setName("web");
+            source.offer("pending");
+            server.registerWorkerService(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            assertFalse(server.shutdown().complete());
+            assertFalse(source.tryOffer("late"));
+            assertEquals(1, source.discardedCount());
+            assertTrue(source.workThreads.isEmpty());
+        } finally {
+            release.countDown();
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
     void aMailboxRefusalDoesNotReserveTheCoHostName() throws Exception {
         var server = MongooseServer.bootServer(MongooseServerConfig.builder()
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
@@ -518,11 +558,11 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
-    void plainCoHostDrainsTheRemainingTurnsBeforeRemoval() throws Exception {
+    void drainingCoHostDrainsTheRemainingTurnsBeforeRemoval() throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
         var first = new java.util.concurrent.atomic.AtomicBoolean(true);
-        var source = new RecordingSource() {
+        var source = new AnsweringSource() {
             @Override public int doWork() throws Exception {
                 if (first.compareAndSet(true, false)) {
                     entered.countDown();
@@ -543,6 +583,33 @@ class CoHostedServiceGroupTest {
             assertThrows(IllegalStateException.class, () -> source.offer("late"));
         } finally {
             release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void stopDiscardsOnlyPlainStagingNotAlreadyPublishedOrStrictInput() throws Exception {
+        var published = new java.util.concurrent.CountDownLatch(1);
+        var source = new RecordingSource() {
+            @Override public int doWork() throws Exception {
+                if (published.getCount() == 0) return 0; // hold the rest before publication
+                int n = super.doWork();
+                if (n > 0) published.countDown();
+                return n;
+            }
+        };
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        try {
+            source.offer("already published");
+            assertTrue(published.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 0; i < 200_000; ++i) source.offer("pending");
+            var report = server.shutdownReport();
+            assertTrue(report.result().complete(), report.toString());
+            assertEquals(List.of("already published"), EVENTS);
+            assertEquals(List.of("web-agent: web discarded 200000 staged items"), report.warnings());
+            assertEquals(report, server.shutdownReport());
+            assertThrows(IllegalStateException.class, () -> source.offer("late"));
+        } finally {
             server.shutdown();
         }
     }
@@ -811,6 +878,70 @@ class CoHostedServiceGroupTest {
         assertFalse(interruptedAtClose.get(), "startup cancellation must not interrupt shared-thread cleanup");
         assertFalse(web.agentStarted);
         assertNull(web.stoppedAdmittingOn);
+    }
+
+    @Test
+    void closingServerBeforeStartReclaimsCoHostInput() {
+        var server = new MongooseServer(MongooseServerConfig.builder()
+                .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup("pg").build()).build());
+        var feed = new RecordingSource();
+        feed.setName("web");
+        feed.offer("pending");
+        server.registerWorkerService(EventFeedConfig.builder().instance(feed).name("web")
+                .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        assertTrue(server.shutdown().complete());
+        assertEquals(1, feed.discardedCount());
+        assertFalse(feed.tryOffer("late"));
+        assertFalse(feed.closed);
+        assertEquals(List.of("web-agent: web discarded 1 staged items"), server.lastShutdownReport().warnings());
+    }
+
+    @Test
+    void unstartedPlainRegistrationStillOwnsItsStaging() {
+        var group = new ComposingServiceAgent("pending", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                null, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("host");
+        var feed = new RecordingSource() {
+            @Override public String getFeedName() { throw new AssertionError("do not call from shutdown"); }
+        };
+        feed.setName("pending-input");
+        feed.offer("pending");
+        group.registerServer(EventFeedConfig.builder().instance(feed).name("pending-input")
+                .agent("pending", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        group.onClose();
+        assertFalse(feed.tryOffer("late"));
+        assertEquals(1, feed.discardedCount());
+        var warnings = new java.util.ArrayList<String>();
+        group.collectCloseWarnings(warnings);
+        assertEquals(List.of("pending: pending-input discarded 1 staged items"), warnings);
+        assertFalse(feed.closed, "unstarted delegate does not receive lifecycle callbacks");
+    }
+
+    @Test
+    void failedStartFencesSiblingsBeforePooledCleanup() {
+        var failed = new RecordingSource();
+        failed.setName("failed");
+        failed.failStart = true;
+        var sibling = new RecordingSource();
+        sibling.setName("sibling");
+        sibling.offer("pending");
+        failed.offer((com.telamin.mongoose.service.pool.PoolAware) () -> {
+            try { sibling.doWork(); }
+            catch (Exception e) { throw new IllegalStateException(e); }
+            return null;
+        });
+        var cfg = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
+                        .put("recorder", new EventProcessorConfig(new Recorder())).build())
+                .addThread(ThreadConfig.builder().agentName("sources").coHostProcessorGroup("pg").build());
+        for (var source : List.of(failed, sibling)) {
+            cfg.addEventFeed(EventFeedConfig.builder().instance(source).name(source.getName())
+                    .agent("sources", new SleepingMillisIdleStrategy(1)).build());
+        }
+        assertThrows(Exception.class, () -> MongooseServer.bootServer(cfg.build(), rec -> { }));
+        assertEquals(0, sibling.publishedCount());
+        assertEquals(1, sibling.discardedCount());
+        assertEquals(1, failed.discardedCount());
     }
 
     @Test

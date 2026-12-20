@@ -102,7 +102,16 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                     throw new IllegalStateException("duplicate hosted service " + server.exportedService().serviceName());
                 }
                 hostedAgents.add(server);
-                if (toStartList.offer(server)) return;
+                if (toStartList.offer(server)) {
+                    // Plain staging transfers at registration, not only after onStart:
+                    // a sibling can fail, or stop can overtake this mailbox entry.
+                    var exported = server.exportedService();
+                    if (coHostedBy != null && exported.instance() instanceof InMemoryEventSource<?> memory
+                            && !(memory instanceof DrainingEventSource)) {
+                        staged.add(new StagedInput(exported.serviceName(), memory));
+                    }
+                    return;
+                }
                 hostedAgents.remove(server);
                 if (coHostedBy != null) break;
             }
@@ -173,7 +182,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private final java.util.Queue<Runnable> onAgentThread = new java.util.concurrent.ConcurrentLinkedQueue<>();
     // Owner-thread only. A registered delegate is not ready for lifecycle messages
     // until its own onStart has returned successfully.
-    private final java.util.List<InMemoryEventSource<?>> staged = new java.util.ArrayList<>();
+    // Stop diagnostics may read this list while an owner's activation is still in progress.
+    private record StagedInput(String name, InMemoryEventSource<?> memory) {}
+    private final java.util.List<StagedInput> staged = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.List<DrainingEventSource> startedDrains = new java.util.ArrayList<>();
     private final java.util.Set<DrainingEventSource> fenced = java.util.Collections.newSetFromMap(
             new java.util.IdentityHashMap<>());
@@ -186,6 +197,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     public void collectCloseWarnings(java.util.List<String> warnings) {
         if (endedAbnormally) warnings.add(roleName() + ": owner ended abnormally");
+        for (var input : staged) {
+            var memory = input.memory();
+            long lost = memory.discardedCount();
+            if (lost > 0) warnings.add(roleName() + ": " + input.name() + " discarded " + lost + " staged items");
+            long failed = memory.discardReleaseFailures();
+            if (failed > 0) warnings.add(roleName() + ": " + input.name() + " unconfirmed releases: " + failed);
+        }
         if (flushFailed) warnings.add(roleName() + ": replies not confirmed flushed");
         if (closeFailure != null) warnings.add(roleName() + ": agent close failed");
     }
@@ -258,8 +276,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     // Only the owner mutates the active list. A false reply retries failed fences,
     // never completed fences. No acknowledgement until the last onClose returns.
     private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request) {
-        stopping = true;
-        for (var memory : staged) memory.fenceInput();
+        fenceStaging();
+        // Bound cleanup work per turn. Strict sources keep publishing their own staged input.
+        for (var input : staged) input.memory().discardStaged(8192);
         boolean success = true;
         for (var source : startedDrains) {
             if (fenced.contains(source)) continue;
@@ -276,7 +295,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             return;
         }
         for (var source : fenced) if (!source.inputDrained()) return;
-        for (var memory : staged) if (!memory.inputDrained()) return;
+        for (var input : staged) if (!input.memory().stagingEmpty()) return;
         if ((!fenced.isEmpty() || !staged.isEmpty()) && !eventFlowManager.flushPending(hostedServices())) return;
         removeOnOwner(s -> s.exportedService().instance() instanceof com.telamin.mongoose.service.EventSource
                 && !(s.exportedService().instance() instanceof DrainingEventSource));
@@ -341,6 +360,25 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
+    /** Only after cancellation/terminal refusal proves the owner cannot claim this group. */
+    public boolean unstartedStaging() {
+        return agentThread == null && !staged.isEmpty();
+    }
+
+    public void discardUnstartedStaging() {
+        if (agentThread != null) throw new IllegalStateException("group started: " + roleName());
+        fenceStaging();
+        for (var input : staged) input.memory().discardStaged(Integer.MAX_VALUE);
+    }
+
+    private void fenceStaging() {
+        if (stopping) return;
+        synchronized (hostedAgents) {
+            stopping = true;
+        }
+        for (var input : staged) input.memory().fenceForShutdown();
+    }
+
     @Override
     public void onClose() {
         log.info("onClose");
@@ -370,8 +408,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 }
             }
         } finally {
-            stopping = true;
-            for (var memory : staged) memory.fenceInput();
+            fenceStaging();
+            for (var input : staged) input.memory().discardStaged(Integer.MAX_VALUE);
             for (var service : active) closeDelegate(service);
             active.clear();
             try {
@@ -402,6 +440,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             ServiceAgent<?> service = toStartList.poll();
             if (service == null) break;
             var exported = service.exportedService();
+            boolean startingDelegate = false;
             try {
                 exported.init();
                 serviceRegistry.init();
@@ -419,18 +458,37 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 }
                 exported.start();
                 if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
+                startingDelegate = true;
                 service.delegate().onStart();
+                startingDelegate = false;
                 mongooseServer.agentServiceActivated(exported);
                 active.add(service);
-                if ((coHostedBy != null || instance instanceof DrainingEventSource)
-                        && instance instanceof InMemoryEventSource<?> memory) staged.add(memory);
+                if (instance instanceof DrainingEventSource && instance instanceof InMemoryEventSource<?> memory) {
+                    staged.add(new StagedInput(exported.serviceName(), memory));
+                }
                 if (exported.instance() instanceof DrainingEventSource source) startedDrains.add(source);
             } catch (RuntimeException | Error failed) {
-                if (exported.instance() instanceof InMemoryEventSource<?> memory && coHostedBy != null) memory.fenceInput();
+                if (coHostedBy != null && !startUpComplete.get()) fenceStaging();
+                if (exported.instance() instanceof InMemoryEventSource<?> memory && coHostedBy != null) {
+                    memory.fenceForShutdown();
+                    memory.discardStaged(Integer.MAX_VALUE);
+                }
                 // Stop discovers ownership from hostedAgents, including during a failed activation.
                 closeDelegate(service);
-                mongooseServer.agentServiceFailed(exported);
-                hostedAgents.remove(service);
+                try {
+                    mongooseServer.agentServiceFailed(exported);
+                } catch (RuntimeException retirementFailure) {
+                    if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
+                } finally {
+                    hostedAgents.remove(service);
+                }
+                // Standalone delegates used to be added to Agrona after group start.
+                // A recoverable onStart failure must not abort the whole group.
+                if (coHostedBy == null && startingDelegate && failed instanceof RuntimeException
+                        && !(failed instanceof org.agrona.concurrent.AgentTerminationException)) {
+                    log.log(java.util.logging.Level.WARNING, "delegate start failed: " + exported.serviceName(), failed);
+                    continue;
+                }
                 throw failed;
             }
         }

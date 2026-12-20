@@ -478,6 +478,10 @@ One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop
    the group count. A pending removal leaves the stop incomplete, not permission to call
    `stop()` against a live source. Retry after the owner returns. Draining sources fence
    admission and finish staged input on their owner; their final stop follows owner close.
+   A plain co-hosted in-memory feed instead discards its unpublished staging in
+   bounded batches on the owner. A retry resumes cleanup, not publication. A discarded
+   input is not an acknowledgement or a per-queue drop. The final shutdown report
+   identifies the group, feed and loss count even when shutdown completes.
    A standalone feed-only runner still closing at the bound does not block processor close.
    Delivery is then unconfirmed. Source teardown waits for runner close.
 3. Drain events already queued to processors, at most `shutdownDrainTimeoutMillis` (default 2000 ms). On expiry,

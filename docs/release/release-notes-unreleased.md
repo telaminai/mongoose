@@ -7,6 +7,11 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
 - See the [threading model](../architecture/threading-model.md#optional-co-hosting) for
   placement, push overload and shutdown restrictions. Existing groups keep separate
   threads by default. A shared owner does not spin on full queues.
+- Plain co-hosted in-memory feeds discard and count unpublished staging at shutdown;
+  published queues still drain. Use `tryOffer` to handle refusal without an exception.
+  `DrainingEventSource` retains strict input draining.
+- A removed ordinary feed name can be registered again. A recoverable failure in
+  an ordinary worker's agent `onStart` is isolated; co-host startup remains fail-fast.
 - Mixed groups now require confirmed source removal before teardown. A stalled
   callback can leave the server stopping; retry shutdown once it returns.
 - `StopResult` keeps its six components. Use `shutdownReport()` to check completion

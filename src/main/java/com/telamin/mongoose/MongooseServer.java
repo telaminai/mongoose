@@ -126,7 +126,6 @@ public class MongooseServer implements MongooseServerController {
     public static final String CONFIG_FILE_PROPERTY = "mongooseServer.config.file";
     private static LogRecordListener logRecordListener = logRecord -> {log.info(logRecord.toString());};
     private final MongooseServerConfig mongooseServerConfig;
-    private final EventFlowManager flowManager = new EventFlowManager();
     private final ConcurrentHashMap<String, ComposingEventProcessorAgentRunner> composingEventProcessorAgents = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ComposingWorkerServiceAgentRunner> composingServiceAgents = new ConcurrentHashMap<>();
     /**
@@ -140,6 +139,7 @@ public class MongooseServer implements MongooseServerController {
     private final Object coHostLock = new Object();
     private volatile boolean coHostStartCompleted;
     private final ConcurrentHashMap<String, Service<?>> registeredServices = new ConcurrentHashMap<>();
+    private final EventFlowManager flowManager = new EventFlowManager(registeredServices::get);
     /** Audit capture service — used during processor registration to attach + auto-start. NoOp when capture is off. */
     private com.telamin.mongoose.service.audit.MongooseAuditCaptureService auditCaptureService =
             com.telamin.mongoose.internal.NoOpAuditCaptureService.INSTANCE;
@@ -907,7 +907,10 @@ public class MongooseServer implements MongooseServerController {
                 ServiceRetirement owner = serviceRetirements.computeIfAbsent(removed.instance(),
                         instance -> new ServiceRetirement(removed));
                 if (expected != null && removed.instance() instanceof com.telamin.mongoose.service.LifeCycleEventSource
-                        && flowManager.knowsEventSource(removed.instance())) owner.detachedFeed = true;
+                        && flowManager.knowsEventSource(removed.instance())) {
+                    flowManager.retainForStop((com.telamin.mongoose.service.LifeCycleEventSource<?>) removed.instance());
+                    owner.detachedFeed = true;
+                }
                 retirement = new RemovedService(removalId, removed, owner);
                 owner.aliases.add(retirement);
                 removedServices.put(removalId, retirement);
@@ -1789,11 +1792,10 @@ public class MongooseServer implements MongooseServerController {
         ConcurrentHashMap<String, LifecycleManager.GroupRunner> map = toGroupRunnerMap(composingServiceAgents);
         coHostedServiceAgents.forEach((name, group) -> {
             var host = composingEventProcessorAgents.get(group.coHostedBy());
-            if (host == null) return;           // never attached: nothing of it runs
             map.put(name, new LifecycleManager.GroupRunner() {
                 @Override
                 public AgentRunner getGroupRunner() {
-                    return host.groupRunner();  // the processor group's: read for liveness only, never closed here
+                    return host == null ? null : host.groupRunner();  // no runner of its own
                 }
 
                 @Override
@@ -1820,6 +1822,7 @@ public class MongooseServer implements MongooseServerController {
                 public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
                     // removed on the processor group's thread, which still runs: processor groups close after the drain.
                     // A host thread that has ended runs nothing: its cleanup after death closes the group
+                    if (host == null) return true; // no attachment, still clean up accepted staging
                     Thread hostThread = host.groupRunner().thread();
                     if (hostThread == null || hostThread == AgentRunner.TOMBSTONE || !hostThread.isAlive()) return true;
                     // A detached service can still be executing its close callback.
@@ -2658,7 +2661,8 @@ public class MongooseServer implements MongooseServerController {
                         ? MongooseServerConfig.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MILLIS
                         : mongooseServerConfig.getShutdownDrainTimeoutMillis();
                 if (lifecycleState.get() == LifecycleState.STOPPING_BEFORE_START) {
-                    result = lifecycleManager.closeBeforeStart(toGroupRunnerMap(composingEventProcessorAgents), shutdownServices(false), deadline);
+                    result = lifecycleManager.closeBeforeStart(toGroupRunnerMap(composingEventProcessorAgents),
+                            shutdownServices(false), deadline, coHostedServiceAgents);
                 } else {
                     result = lifecycleManager.stop(true, toGroupRunnerMap(composingEventProcessorAgents),
                             serviceGroupsForStop(), shutdownServices(), flowManager, drainTimeoutMillis,

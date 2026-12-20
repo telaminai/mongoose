@@ -23,6 +23,115 @@ class OrdinarySourceShutdownTest {
     }
 
     @Test
+    void removedOrdinaryFeedNameCanBeReused() throws Exception {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        try {
+            var original = new InMemoryEventSource<>();
+            var replacement = new InMemoryEventSource<>();
+            server.registerEventSource("replaceable", original);
+            server.removeService("replaceable");
+            server.registerEventSource("replaceable", replacement);
+            replacement.publishNow("replacement");
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
+    void supersededRegistrationCannotOverwriteItsReplacement() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var stopped = new AtomicInteger();
+        var fresh = new InMemoryEventSource<>() {
+            @Override public void stop() { stopped.incrementAndGet(); }
+        };
+        var stale = new InMemoryEventSource<>() {
+            @Override public void setEventFlowManager(com.telamin.mongoose.dispatch.EventFlowManager flow, String name) {
+                server.removeService(name);
+                server.registerEventSource(name, fresh);
+                super.setEventFlowManager(flow, name);
+            }
+        };
+        try {
+            assertThrows(IllegalStateException.class, () -> server.registerEventSource("race", stale));
+            assertSame(fresh, server.registeredServices().get("race").instance());
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, stopped.get());
+    }
+
+    @Test
+    void supersededPublisherCallbackCannotReconfigureReplacement() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var mapped = new AtomicInteger();
+        var fresh = new InMemoryEventSource<>();
+        fresh.setDataMapper(value -> { mapped.incrementAndGet(); return value; });
+        var stale = new InMemoryEventSource<>() {
+            @Override public void setEventToQueuePublisher(com.telamin.mongoose.dispatch.EventToQueuePublisher<Object> p) {
+                server.removeService("race");
+                server.registerEventSource("race", fresh);
+            }
+        };
+        try {
+            assertThrows(IllegalStateException.class, () -> server.registerEventSource("race", stale));
+            fresh.start();
+            fresh.publishNow("item");
+            assertEquals(1, mapped.get());
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
+    void replacementDoesNotOrphanFailedAgentLifecycle() throws Exception {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        class Source extends InMemoryEventSource<Object> {
+            int stops, teardowns;
+            @Override public void stop() { stops++; }
+            @Override public void tearDown() { teardowns++; }
+        }
+        var old = new Source();
+        var fresh = new Source();
+        try {
+            var service = new com.telamin.fluxtion.runtime.service.Service<>(old, "failed");
+            server.registerAgentService(service);
+            server.agentServiceFailed(service);
+            server.registerEventSource("failed", fresh);
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+        for (var source : java.util.List.of(old, fresh)) {
+            assertEquals(1, source.stops);
+            assertEquals(1, source.teardowns);
+        }
+    }
+
+    @Test
+    void ordinaryDelegateStartFailureDoesNotTakeDownSibling() throws Exception {
+        var started = new CountDownLatch(1);
+        var running = new CountDownLatch(1);
+        var failedWork = new AtomicInteger();
+        var broken = new Worker() {
+            @Override public void onStart() { started.countDown(); throw new IllegalStateException("worker failed"); }
+            @Override public int doWork() { return failedWork.incrementAndGet(); }
+        };
+        var sibling = new Worker() {
+            @Override public int doWork() { if (started.getCount() == 0) running.countDown(); return 0; }
+        };
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder()
+                .addService(ServiceConfig.builder().service(broken).name("broken")
+                        .agent("workers", new SleepingMillisIdleStrategy(1)).build())
+                .addService(ServiceConfig.builder().service(sibling).name("healthy")
+                        .agent("workers", new SleepingMillisIdleStrategy(1)).build()).build(), rec -> { });
+        try {
+            assertTrue(running.await(3, TimeUnit.SECONDS));
+            assertEquals(0, failedWork.get());
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
     void workerOnlyCloseFailureDoesNotBlockServiceShutdown() throws Exception {
         var running = new CountDownLatch(1);
         var stops = new AtomicInteger();

@@ -104,12 +104,20 @@ that names the group and the processor. Before this, boot went ahead and the dup
 
 To check for losses, call `server.shutdownReport()` and inspect both `result()` and
 `warnings()`. A pending source removal needs a retry after the owner returns.
-A co-hosted in-memory feed stages input without a capacity limit. At shutdown it
-fences new offers and drains already accepted work, up to 64 items per turn. Stop
-external writers first. Repeated short shutdown attempts can expire before a large
-backlog clears. Check progress, then explicitly retry `shutdown()`: `awaitStopped()`
-does not resume an incomplete attempt. Never block the owning processor thread
-waiting for its own feed. For a bounded shutdown latency, bound admission upstream.
+A plain co-hosted in-memory feed fences offers and discards unpublished staging
+at stop, before mapping, recording or queue admission. Stop writers and wait for
+publication **before** shutdown if this loss is unacceptable. Use a draining
+source for strict input drain. Already published events keep their usual queue
+policy and drain deadline.
+
+Read `discardedCount()` and the per-feed shutdown warning separately from subscriber
+drops. After successful removal, accepted inputs equal completed publish attempts
+plus staged discards. Attempts include filtered or dropped items, not just deliveries.
+An unconfirmed release is counted separately and is not retried: it may already
+have returned the object. Check `discardReleaseFailures()` and investigate the cause.
+Cleanup still costs time for each input, especially with user reset hooks. Bound
+admission upstream and retry an incomplete `shutdown()` after the owner makes
+progress; `awaitStopped()` does not resume it.
 
 A warning about an unconfirmed flush or a drain deadline means that completion
 alone cannot tell you which replies arrived. Reconcile with the client or journal
