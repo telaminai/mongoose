@@ -1,6 +1,11 @@
 package com.telamin.mongoose.dutycycle;
 
+import com.telamin.fluxtion.runtime.DataFlow;
+import com.telamin.fluxtion.runtime.input.EventFeed;
 import com.telamin.fluxtion.runtime.node.ObjectEventHandlerNode;
+import com.telamin.mongoose.service.CallBackType;
+import com.telamin.mongoose.service.EventSourceKey;
+import com.telamin.mongoose.service.EventSubscriptionKey;
 import com.telamin.mongoose.MongooseServer;
 import com.telamin.mongoose.config.EventFeedConfig;
 import com.telamin.mongoose.config.EventProcessorConfig;
@@ -189,6 +194,64 @@ class CoHostedServiceGroupTest {
                 .addThread(ThreadConfig.builder().agentName("web-agent").coHostProcessorGroup(coHost).build())
                 .build();
         return MongooseServer.bootServer(config, rec -> { });
+    }
+
+    // Unlike a named subscription, a keyed subscription resolves its publisher during start.
+    static final class KeyedRecorder implements DataFlow {
+        private EventFeed feed;
+        @Override public void addEventFeed(EventFeed feed) { this.feed = feed; }
+        @Override public void init() {}
+        @Override public void stop() {}
+        @Override public void tearDown() {}
+        @Override public void start() {
+            for (String name : List.of("web", "other")) {
+                feed.subscribe(this, new EventSubscriptionKey<>(new EventSourceKey<>(name), CallBackType.ON_EVENT_CALL_BACK));
+            }
+        }
+        @Override public void onEvent(Object event) {
+            if (event instanceof String) {
+                HANDLER_THREADS.add(Thread.currentThread());
+                EVENTS.add(event);
+            }
+        }
+    }
+
+    @Test
+    void bothHostsRegisterTheirConfiguredFeedsBeforeEitherProcessorSubscribes() throws Exception {
+        var web = new RecordingSource() {
+            @Override public void init() {
+                try {
+                    Thread.sleep(200); // the peer reaches its subscriptions first without a boot fence
+                } catch (InterruptedException interrupted) {
+                    throw new IllegalStateException(interrupted);
+                }
+                super.init();
+            }
+        };
+        var other = new RecordingSource();
+        web.setName("web");
+        other.setName("other");
+        var config = MongooseServerConfig.builder();
+        for (RecordingSource feed : List.of(web, other)) {
+            String name = feed.getName();
+            String group = "pg-" + name;
+            config.addProcessorGroup(EventProcessorGroupConfig.builder().agentName(group)
+                    .idleStrategy(new SleepingMillisIdleStrategy(1))
+                    .put("recorder-" + name, EventProcessorConfig.builder().handler(new KeyedRecorder()).build()).build())
+                    .addEventFeed(EventFeedConfig.builder().instance(feed).name(name).broadcast(true)
+                            .agent(name + "-agent", new SleepingMillisIdleStrategy(1)).build())
+                    .addThread(ThreadConfig.builder().agentName(name + "-agent").coHostProcessorGroup(group).build());
+        }
+        var server = MongooseServer.bootServer(config.build(), rec -> { });
+        try {
+            web.offer("first");
+            other.offer("second");
+            await(() -> EVENTS.size() >= 4, "both feeds reached both groups");
+            assertEquals(List.of("first", "first", "second", "second"), EVENTS.stream().map(Object::toString).sorted().toList());
+            assertEquals(2, Set.copyOf(HANDLER_THREADS).size());
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
     }
 
     @Test

@@ -2347,6 +2347,27 @@ public class MongooseServer implements MongooseServerController {
                 : mongooseServerConfig.getStartupTimeoutMillis();
         try {
             startupThread = Thread.currentThread();
+            if (!coHostedServiceAgents.isEmpty() && processorGroups.size() > 1) {
+                // Only the initial boot cohort participates, after its leading CoHost intents.
+                // No control reply, service lock or runner launch depends on crossing this fence.
+                var ready = new java.util.concurrent.CountDownLatch(processorGroups.size());
+                processorGroups.values().forEach(runner -> {
+                    var owner = (ComposingEventProcessorAgent) runner.getGroup();
+                    owner.beforeProcessorStart(() -> {
+                        ready.countDown();
+                        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(startupTimeoutMillis);
+                        try {
+                            while (!ready.await(5, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                                if (isStopRequested() || System.nanoTime() - end >= 0) {
+                                    throw new IllegalStateException("configured feed startup incomplete: " + owner.roleName());
+                                }
+                            }
+                        } catch (InterruptedException cancelled) {
+                            throw new IllegalStateException("configured feed startup cancelled", cancelled);
+                        }
+                    });
+                });
+            }
             lifecycleManager.start(registeredServices, serviceGroups, processorGroups, flowManager, registeredAgentServices,
                     startupTimeoutMillis);
             awaitCoHosts(startupTimeoutMillis);

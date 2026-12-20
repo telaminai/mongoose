@@ -356,6 +356,12 @@ public final class ControlDriver {
         return mailbox.size();
     }
 
+    /** Configured hosts precede processor adds. Never reorder a later run-time attachment. */
+    public boolean nextIsCoHost() {
+        ControlRequest next = mailbox.peek();
+        return next != null && next.kind() == ControlRequest.Kind.CO_HOST;
+    }
+
     /**
      * Apply up to {@code max} requests and every pending completion, stopping early once {@code budgetNanos} has
      * passed (at least one request is always applied).

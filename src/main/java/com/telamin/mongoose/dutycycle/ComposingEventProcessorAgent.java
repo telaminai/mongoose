@@ -194,6 +194,12 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private volatile boolean isolateStartFailuresAtBoot;
     /** True only while onStart applies the requests accepted before the group started. Agent thread only. */
     private boolean bootDraining;
+    private Runnable configuredFeedsReady;
+
+    /** Boot snapshot only: configured sources across groups must precede keyed subscriptions. */
+    public void beforeProcessorStart(Runnable configuredFeedsReady) {
+        this.configuredFeedsReady = configuredFeedsReady;
+    }
     /** Whether a boot start failure fails the group's start (else it is isolated and reported). Agent thread only. */
     private boolean bootFailFast;
     /** The first boot processor whose start failed, and why. Agent thread only. */
@@ -602,6 +608,14 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             int boot = control.queued();
             bootDraining = true;
             try {
+                if (configuredFeedsReady != null) {
+                    while (boot > 0 && bootFailure == null && control.nextIsCoHost()) {
+                        control.drain(1, Long.MAX_VALUE);
+                        boot--;
+                    }
+                    if (bootFailure == null) configuredFeedsReady.run();
+                    configuredFeedsReady = null;
+                }
                 for (int i = 0; i < boot && bootFailure == null; i++) {
                     control.drain(1, Long.MAX_VALUE);
                 }
