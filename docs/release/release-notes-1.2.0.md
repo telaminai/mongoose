@@ -1,4 +1,6 @@
-# Unreleased changes
+# Mongoose 1.2.0
+
+Java 21. Available from the [Fluxtion public Repsy repository](https://repo.repsy.io/mvn/fluxtion/fluxtion-public).
 
 ## Pooled event migration from 1.1.4
 
