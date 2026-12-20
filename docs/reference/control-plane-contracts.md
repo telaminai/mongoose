@@ -443,12 +443,16 @@ Once `shutdown()` has begun:
 
 ```java
 public StopResult shutdown()
+public ShutdownReport shutdownReport() // runs shutdown, returns result and warnings together
+public ShutdownReport lastShutdownReport() // null before the first attempt completes
 public void stop()                    // shutdown(), result discarded
 public StopResult lastStopResult()    // the last attempt's result, or null
 public boolean awaitStopped(long timeout, TimeUnit unit) throws InterruptedException
 
 public record StopResult(boolean complete, boolean handedOff, String blockedStartup,
-                         List<String> groupsRunning, List<String> servicesLeftRunning) { }
+                         List<String> groupsRunning, List<String> servicesLeftRunning,
+                         List<StopResult.HeldName> heldNames) { }
+public record ShutdownReport(StopResult result, List<String> warnings) { }
 ```
 
 | Field | Meaning |
@@ -458,17 +462,31 @@ public record StopResult(boolean complete, boolean handedOff, String blockedStar
 | `blockedStartup` | The startup, admission or coordination step that blocked this attempt, or `null`. |
 | `groupsRunning` | Groups or cleanup tasks not confirmed finished. Current group entries are raw group names; the internal helper keys use `processor:` / `service:`. Bracketed notes include `<event sources stopping>` and `<audit capture stopping>`. Do not parse raw names as a stable typed protocol. |
 | `servicesLeftRunning` | Services not confirmed stopped: a group may still use them, their stop is still running, or their stop failed. |
+| `heldNames` | Processor identities still reserved by dead groups or quarantined processors. |
+
+A complete stop is not a delivery receipt. Check `warnings()` on the report for unconfirmed
+flushes, queue drain deadlines, worker cleanup and peer-release problems. A hand-off has no
+final diagnostics yet. Once stopped, another call returns the final report.
 
 ### Phases and the deadline
 
 One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop. Each phase gets what is left:
 
 1. Fence startup: ask an in-progress startup step to return, and wait for it.
-2. Stop feeds: close agent groups that host only event sources; take event sources off shared groups; stop every
-   event source. This phase is also capped at 5 s.
+2. Request source removal from all mixed and co-hosted owners before waiting. Close ordinary
+   feed-only groups concurrently. All share one deadline capped at 5 s; it is not divided by
+   the group count. A pending removal leaves the stop incomplete, not permission to call
+   `stop()` against a live source. Retry after the owner returns. Draining sources fence
+   admission and finish staged input on their owner; their final stop follows owner close.
+   A standalone feed-only runner still closing at the bound does not block processor close.
+   Delivery is then unconfirmed. Source teardown waits for runner close.
 3. Drain events already queued to processors, at most `shutdownDrainTimeoutMillis` (default 2000 ms). On expiry,
    log the pending count and proceed to release the queues; remaining entries may be dropped, not delivered.
-4. Close every processor group, each from its own tracked helper thread.
+4. Close ordinary processor groups before those hosting services. Hosting groups keep workers
+   available during peer processor releases until the stop deadline less a small close reserve.
+   A close interrupt during that wait is deferred through cleanup. A missed peer deadline is a
+   warning, not proof of safe cross-group calls. Owners give draining sources up to 1 s within
+   the remaining budget to flush replies. A dead owner cannot be recreated by a cleanup helper.
 5. **Only if every processor group closed**: close the service agent groups, then stop the registered services
    (including removed services the server still owns), each on a helper thread.
 6. Run the capture service's final `stopAll()` cleanup. A group with unresolved physical capture resource permits

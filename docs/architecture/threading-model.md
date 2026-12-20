@@ -50,6 +50,35 @@ its own thread or necessarily its own feed queue.
 Scheduler expiry actions run on the scheduler thread. To change processor state, publish into its group or use
 `ScheduledTriggerNode`; do not run the processor directly from the scheduler.
 
+### Optional co-hosting
+
+A service agent group can share a processor group's thread. For a service group named
+`ingress` and an existing processor group named `orders`, configure:
+
+```yaml
+agentThreads:
+  - agentName: ingress
+    coHostProcessorGroup: orders
+```
+
+Leave this unset for independent threads. Names must differ; use one placement per service
+group. The host supplies the idle strategy and core pinning. Do not specify separate ones on
+the guest. Boot checks the host exists. Runtime registration means admission, not readiness:
+check the service health gauge with monitoring enabled and the co-host group status.
+
+A shared thread still dispatches through the normal event queue. Keep turns finite; never
+wait synchronously for the processor, another co-host or a reply that needs this thread.
+An in-memory co-host publishes up to 64 items per turn. Use `offer` across threads;
+a handler pipe automatically queues a foreign publisher's value for its owner.
+Direct `publishNow` is owner-only when shared. After the admission fence, a new in-memory
+offer fails. A custom draining source must fence all producers and report input drained
+only when no staged input remains. The server cannot see inside an arbitrary source.
+
+Co-hosted workers close with their processor group, **before** standalone workers.
+Do not call a co-host from a standalone worker during shutdown. A fatal owner failure
+may require cleanup from another thread; an owner-affine resource cannot assume that
+such cleanup can finish its network writes.
+
 ## 2) Lifecycle and when things start
 
 Lifecycle participants expose different callbacks; they do not all follow one identical sequence on one thread.

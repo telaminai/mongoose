@@ -102,6 +102,19 @@ that names the group and the processor. Before this, boot went ahead and the dup
 
 ## Shutdown
 
+To check for losses, call `server.shutdownReport()` and inspect both `result()` and
+`warnings()`. A pending source removal needs a retry after the owner returns.
+A co-hosted in-memory feed stages input without a capacity limit. At shutdown it
+fences new offers and drains already accepted work, up to 64 items per turn. Stop
+external writers first. Repeated short shutdown attempts can expire before a large
+backlog clears. Check progress, then explicitly retry `shutdown()`: `awaitStopped()`
+does not resume an incomplete attempt. Never block the owning processor thread
+waiting for its own feed. For a bounded shutdown latency, bound admission upstream.
+
+A warning about an unconfirmed flush or a drain deadline means that completion
+alone cannot tell you which replies arrived. Reconcile with the client or journal
+before retrying business operations.
+
 `MongooseServer.shutdown()` runs an ordered, **bounded** shutdown and returns a `StopResult` saying what it achieved.
 `stop()` delegates to it and discards the result; inspect `lastStopResult()` or call `shutdown()` when you need it. The full contract is in
 [Control-plane contracts: Shutdown](control-plane-contracts.md#shutdown). In operational terms:
