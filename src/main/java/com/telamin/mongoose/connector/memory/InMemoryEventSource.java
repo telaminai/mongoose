@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @SuppressWarnings("all")
 public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceService<T> {
 
+    // Yield to readers and control work even when offers never stop. Match the
+    // standard reader's per-turn batch; queue overload policy still applies.
+    private static final int MAX_PER_TURN = 64;
     private final ConcurrentLinkedQueue<T> pending = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean startComplete = new AtomicBoolean(false);
 
@@ -132,7 +135,7 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
     public int doWork() throws Exception {
         int count = 0;
         T item;
-        while ((item = pending.poll()) != null) {
+        while (count < MAX_PER_TURN && (item = pending.poll()) != null) {
             try {
                 if (publishToQueue) {
                     output.publish(item);

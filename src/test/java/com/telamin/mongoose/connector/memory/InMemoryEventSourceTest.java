@@ -18,6 +18,27 @@ import java.util.stream.Collectors;
 class InMemoryEventSourceTest {
 
     @Test
+    void aBackloggedFeedYieldsToItsReaderBeforeFillingTheSameQueueTwice() throws Exception {
+        var source = new InMemoryEventSource<Integer>();
+        var publisher = new EventToQueuePublisher<Integer>("shared");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(64);
+        publisher.addTargetQueue(queue, "same-thread-reader");
+        source.setOutput(publisher);
+        source.start();
+        source.startComplete();
+        for (int i = 0; i < 129; i++) source.offer(i);
+
+        // One shared thread: no reader can drain the queue until the feed yields.
+        int received = 0;
+        for (int n; (n = source.doWork()) != 0; ) {
+            Assertions.assertTrue(n > 0 && n <= queue.capacity(), "one turn must be bounded: " + n);
+            for (int i = 0; i < n; i++) Assertions.assertEquals(received++, queue.poll());
+        }
+        Assertions.assertEquals(129, received);
+        Assertions.assertEquals(0, publisher.droppedCount());
+    }
+
+    @Test
     void testOffer_cacheThenPublish_andEventLog() throws Exception {
         // Arrange
         InMemoryEventSource<String> src = new InMemoryEventSource<>();
