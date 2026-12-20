@@ -82,7 +82,10 @@ deadline. Cleanup releases one reference per pooled input using
 the same envelope rules as the queue reader. Items already sent to processor queues
 follow the normal drain. A source implementing `DrainingEventSource` instead fences
 its producers and continues processing staged input until `inputDrained()`; response
-flushing is a separate step. The server cannot see inside an arbitrary source.
+flushing is a separate step. This strict contract starts with successful agent
+activation. An in-memory co-host whose activation fails or is cancelled has no
+drain actor: fence and release its staged input, count it, and report the loss.
+The server cannot see inside an arbitrary source.
 
 Co-hosted workers close with their processor group, **before** standalone workers.
 Do not call a co-host from a standalone worker during shutdown. A fatal owner failure

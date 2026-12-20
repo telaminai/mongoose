@@ -103,11 +103,10 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 }
                 hostedAgents.add(server);
                 if (toStartList.offer(server)) {
-                    // Plain staging transfers at registration, not only after onStart:
+                    // Staging transfers at registration, not only after onStart:
                     // a sibling can fail, or stop can overtake this mailbox entry.
                     var exported = server.exportedService();
-                    if (coHostedBy != null && exported.instance() instanceof InMemoryEventSource<?> memory
-                            && !(memory instanceof DrainingEventSource)) {
+                    if (coHostedBy != null && exported.instance() instanceof InMemoryEventSource<?> memory) {
                         staged.add(new StagedInput(exported.serviceName(), memory));
                     }
                     return;
@@ -392,7 +391,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
         for (var input : staged) {
             var memory = input.memory();
-            if (graceful && active.stream().anyMatch(a -> a.exportedService().instance() == memory)) {
+            if (memory instanceof DrainingEventSource && startedDrains.stream().noneMatch(d -> d == memory)) {
+                memory.fenceUnstarted();
+            } else if (graceful && active.stream().anyMatch(a -> a.exportedService().instance() == memory)) {
                 memory.fenceForDrain(publishUntil);
             } else {
                 memory.fenceForShutdown();
@@ -484,14 +485,15 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 startingDelegate = false;
                 mongooseServer.agentServiceActivated(exported);
                 active.add(service);
-                if (instance instanceof DrainingEventSource && instance instanceof InMemoryEventSource<?> memory) {
+                if (coHostedBy == null && instance instanceof DrainingEventSource
+                        && instance instanceof InMemoryEventSource<?> memory) {
                     staged.add(new StagedInput(exported.serviceName(), memory));
                 }
                 if (exported.instance() instanceof DrainingEventSource source) startedDrains.add(source);
             } catch (RuntimeException | Error failed) {
                 if (coHostedBy != null && !startUpComplete.get()) fenceStaging();
                 if (exported.instance() instanceof InMemoryEventSource<?> memory && coHostedBy != null) {
-                    memory.fenceForShutdown();
+                    memory.fenceUnstarted();
                     memory.discardStaged(Integer.MAX_VALUE);
                 }
                 // Stop discovers ownership from hostedAgents, including during a failed activation.

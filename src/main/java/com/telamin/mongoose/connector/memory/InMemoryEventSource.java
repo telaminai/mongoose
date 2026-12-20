@@ -107,9 +107,15 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         fenceInput();
     }
 
+    /** Lifecycle failure only: no successful onStart, so there is no drain actor. */
+    public final void fenceUnstarted() {
+        discarding = true;
+        fenceInput();
+    }
+
     /** Owner shutdown only. Every successful poll transfers exactly one input reference to cleanup. */
     public final void discardStaged(int limit) {
-        if (cutoff < 0 || this instanceof DrainingEventSource) return;
+        if (cutoff < 0 || (this instanceof DrainingEventSource && !discarding)) return;
         discarding = true;
         for (int i = 0; i < limit; i++) {
             T item = pending.poll();

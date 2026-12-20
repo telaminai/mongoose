@@ -113,7 +113,9 @@ source for strict input drain. Already published events keep their usual queue
 policy and drain deadline.
 
 Read `discardedCount()` and the per-feed shutdown warning separately from subscriber
-drops. After successful removal, accepted inputs equal completed publish attempts
+drops. Failed or cancelled activation can also produce this warning: no agent
+ever became available to drain that staging, even for a strict feed.
+After successful removal, accepted inputs equal completed publish attempts
 plus staged discards. Attempts include filtered or dropped items, not just deliveries.
 An unconfirmed release is counted separately and is not retried: it may already
 have returned the object. Check `discardReleaseFailures()` and investigate the cause.

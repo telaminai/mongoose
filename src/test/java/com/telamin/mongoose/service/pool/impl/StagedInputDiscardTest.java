@@ -69,6 +69,54 @@ class StagedInputDiscardTest {
         assertEquals(2, pool.availableCount());
     }
 
+    static final class FailedFeed extends InMemoryEventSource<Object>
+            implements com.telamin.mongoose.service.DrainingEventSource {
+        boolean attempted;
+        @Override public void onStart() { attempted = true; throw new IllegalStateException("start failed"); }
+        @Override public void stopAdmitting() { fail("never activated"); }
+        @Override public boolean drained() { return false; }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void unactivatedStrictInputIsReclaimedExactlyOnce(boolean start) {
+        var pool = new ObjectPoolManager<>(Item::new, ignored -> {}, 2, 1);
+        var feed = new FailedFeed();
+        feed.setName("web");
+        var held = pool.acquire();
+        held.tracker.acquireReference();
+        feed.offer(held);
+        feed.offer(new NamedFeedEventImpl<>("nested").data(
+                new com.telamin.fluxtion.runtime.event.BroadcastEvent(pool.acquire())));
+        var cfg = com.telamin.mongoose.config.MongooseServerConfig.builder()
+                .addThread(com.telamin.mongoose.config.ThreadConfig.builder()
+                        .agentName("sources").coHostProcessorGroup("pg").build()).build();
+        var server = new com.telamin.mongoose.MongooseServer(cfg);
+        var group = new com.telamin.mongoose.dutycycle.ComposingServiceAgent("sources",
+                new com.telamin.mongoose.dispatch.EventFlowManager(), server,
+                new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("pg");
+        group.registerServer(com.telamin.mongoose.config.EventFeedConfig.builder().name("web").instance(feed)
+                .agent("sources", new org.agrona.concurrent.SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        try {
+            if (start) assertThrows(IllegalStateException.class, group::onStart);
+        } finally {
+            group.onClose();
+            server.shutdown();
+        }
+        assertEquals(start, feed.attempted);
+        assertFalse(feed.tryOffer("late"));
+        assertEquals(2, feed.discardedCount());
+        assertEquals(0, feed.publishedCount());
+        assertEquals(0, feed.discardReleaseFailures());
+        assertEquals(1, held.tracker.currentRefCount());
+        held.tracker.releaseReference();
+        assertEquals(2, pool.availableCount());
+        var warnings = new java.util.ArrayList<String>();
+        group.collectCloseWarnings(warnings);
+        assertTrue(warnings.contains("sources: web discarded 2 staged items"), warnings.toString());
+    }
+
     @Test
     void failureDoesNotReplayCleanupOrSkipTheNextInput() {
         var feed = new InMemoryEventSource<Object>();
