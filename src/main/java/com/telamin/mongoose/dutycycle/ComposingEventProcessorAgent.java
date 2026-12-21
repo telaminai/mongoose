@@ -1293,6 +1293,9 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             if (recorder != null) recorder.attach(name, incarnation, eventProcessor);
             if (replayer != null) replayer.attach(name, incarnation, eventProcessor);
             eventProcessor.registerService(schedulerService);
+            if (mongooseServer != null && (replayer == null || !replayer.replays(eventProcessor))) {
+                mongooseServer.subscribeBootFeeds(ManagedAccess.OWNER, eventProcessor);
+            }
             for (Service<?> svc : registeredServices.values()) {
                 // a replayed processor whose stream records this service arriving later gets it there (review of PR 6, 1)
                 if (replayer != null && replayer.defersService(eventProcessor, svc.serviceName())) continue;

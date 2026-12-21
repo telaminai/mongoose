@@ -28,6 +28,7 @@ final class CoHostShutdownCoordinator {
     private final java.util.Map<String, Loss> retired = new java.util.HashMap<>();
     private final List<DrainingEventSource> started = new ArrayList<>();
     private final Set<DrainingEventSource> fenced = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean admissionDrained;
     private volatile boolean flushFailed;
     private volatile long closeDeadline = Long.MAX_VALUE;
     private long publishUntil;
@@ -95,7 +96,9 @@ final class CoHostShutdownCoordinator {
         if (!fenceSources()) return Progress.RETRY;
         for (var source : fenced) if (!source.inputDrained()) return Progress.PENDING;
         for (var input : inputs) if (!input.staging.empty()) return Progress.PENDING;
-        return flow.flushPending(owner.hostedServices()) ? Progress.READY : Progress.PENDING;
+        if (!flow.flushPending(owner.hostedServices())) return Progress.PENDING;
+        admissionDrained = true;
+        return Progress.READY;
     }
 
     boolean drained() {
@@ -118,12 +121,12 @@ final class CoHostShutdownCoordinator {
 
     void close(CoHostedServiceGroup delegates, boolean onOwner, boolean abnormal) {
         if (started.isEmpty()) return;
-        if (!onOwner || abnormal) {
+        // Agrona can exit on interruption without a failure escaping doWork.
+        if (!onOwner || abnormal || !admissionDrained) {
             flushFailed = true;
             if (onOwner) fenceSources();
             return;
         }
-        if (fenced.isEmpty()) return;
         long end = Math.min(closeDeadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
                 ComposingEventProcessorAgent.DRAIN_FLUSH_MILLIS));
         try {

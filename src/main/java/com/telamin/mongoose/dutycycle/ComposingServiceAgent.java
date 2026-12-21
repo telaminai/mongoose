@@ -107,19 +107,28 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     public <T> void registerServer(ServiceAgent<T> service) {
+        StagedInput<?> input;
         synchronized (hostedAgents) {
             if (coHostedBy != null || service.exportedService().instance() instanceof DrainingEventSource) {
                 registerManaged(service);
                 return;
             }
-            StagedInput.checkOrdinaryRegistration(service.exportedService().instance());
+            input = service.exportedService().instance() instanceof InMemoryEventSource<?> memory
+                    ? StagedInput.of(memory) : null;
+            if (input != null) input.claimOrdinary(ManagedAccess.OWNER);
             hostedAgents.add(service);
         }
         // Preserve Agrona's two mailboxes. Never wait under the group lock.
-        offerBounded(toStartList, () -> {
-            toAddList.add(service);
-            prepare(service, false);
-        }, "service start");
+        try {
+            offerBounded(toStartList, () -> {
+                toAddList.add(service);
+                prepare(service, false);
+            }, "service start");
+        } catch (RuntimeException refused) {
+            hostedAgents.remove(service);
+            if (input != null) input.ordinaryOfferRefused(ManagedAccess.OWNER);
+            throw refused;
+        }
         offerBounded(toCallStartupCompleteList, service, "service start-complete");
     }
 
@@ -132,7 +141,10 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             throw new IllegalStateException("duplicate hosted service " + exported.serviceName());
         }
         var input = exported.instance() instanceof InMemoryEventSource<?> memory ? StagedInput.of(memory) : null;
-        if (input != null) input.claim(ManagedAccess.OWNER);
+        if (input != null) {
+            if (mongooseServer == null) input.claim(ManagedAccess.OWNER);
+            else mongooseServer.claimManagedInput(ManagedAccess.OWNER, exported, input);
+        }
         boolean firstStrict = managed == null;
         if (firstStrict) managed = new CoHostedServiceGroup(this);
         var delegates = managed;
@@ -508,6 +520,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     void reserve(ServiceAgent<?> service) {
         mongooseServer.reserveManaged(ManagedAccess.OWNER, service.exportedService());
+    }
+
+    void stageBootFeed(ServiceAgent<?> service) {
+        mongooseServer.stageBootFeed(ManagedAccess.OWNER, service.exportedService());
+    }
+
+    void retireBootFeed(ServiceAgent<?> service) {
+        mongooseServer.retireBootFeed(ManagedAccess.OWNER, service.exportedService());
     }
 
     void publish(ServiceAgent<?> service) {

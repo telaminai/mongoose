@@ -9,6 +9,9 @@ package com.telamin.mongoose;
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.annotations.runtime.ServiceRegistered;
 import com.telamin.fluxtion.runtime.audit.LogRecordListener;
+import com.telamin.fluxtion.runtime.input.NamedFeed;
+import com.telamin.fluxtion.runtime.input.SubscriptionManagerNode;
+import com.telamin.fluxtion.runtime.input.SubscriptionManager;
 import com.telamin.fluxtion.runtime.service.Service;
 import com.telamin.fluxtion.runtime.service.ServiceRegistryNode;
 import com.telamin.mongoose.config.MongooseServerConfig;
@@ -699,6 +702,12 @@ public class MongooseServer implements MongooseServerController {
         ServiceBroadcast sent;
         java.util.concurrent.locks.Lock read = admitServiceChange();
         if (read == null) {
+            if (managed && bootFeeds.remove(service.serviceName()) != null) {
+                // Shutdown overtook the first turn. Keep draining the bound feed
+                // without exposing a new dependency during teardown.
+                releaseReservation(service);
+                return;
+            }
             throw new IllegalStateException("server is stopping: service '" + service.serviceName() + "' was not registered");
         }
         try {
@@ -1204,6 +1213,18 @@ public class MongooseServer implements MongooseServerController {
         }
     }
 
+    /** Serialize the mailbox claim with ordinary name reservation, before the owner can activate. */
+    public void claimManagedInput(ManagedAccess access, Service<?> service, StagedInput<?> input) {
+        Objects.requireNonNull(access);
+        serviceLock.lock();
+        try {
+            checkManagedIdentity(service);
+            input.claim(access);
+        } finally {
+            serviceLock.unlock();
+        }
+    }
+
     public void reserveManaged(ManagedAccess access, Service<?> service) {
         Objects.requireNonNull(access);
         String name = service.serviceName();
@@ -1230,11 +1251,45 @@ public class MongooseServer implements MongooseServerController {
         }
     }
 
-    /** Boot feeds are published for subscription before their completion callback. */
+    // Only the subscription manager needs a feed before replay. Do not expose
+    // unfinished instances to processors, service injection or health checks.
+    private final ConcurrentHashMap<String, BootFeed> bootFeeds = new ConcurrentHashMap<>();
+
+    public void stageBootFeed(ManagedAccess access, Service<?> service) {
+        Objects.requireNonNull(access);
+        if (service.instance() instanceof NamedFeed<?> feed) {
+            bootFeeds.put(service.serviceName(), new BootFeed(service.serviceName(), feed));
+        }
+    }
+
+    public void subscribeBootFeeds(ManagedAccess access, DataFlow processor) {
+        Objects.requireNonNull(access);
+        if (bootFeeds.isEmpty()) return;
+        SubscriptionManager subscriptions;
+        try {
+            subscriptions = processor.getSubscriptionManager();
+        } catch (UnsupportedOperationException keyedOnly) {
+            // DataFlow's default implementation. Keyed readers subscribe directly.
+            return;
+        }
+        if (subscriptions instanceof SubscriptionManagerNode manager) {
+            bootFeeds.forEach((name, feed) -> manager.registerEventFeedService(feed, name));
+        }
+    }
+
+    public void retireBootFeed(ManagedAccess access, Service<?> service) {
+        Objects.requireNonNull(access);
+        var feed = bootFeeds.remove(service.serviceName());
+        if (feed != null) feed.revoke();
+        releaseReservation(service);
+    }
+
+    /** Publish a managed service only after its completion callback succeeds. */
     public void publishManaged(ManagedAccess access, Service<?> service) {
         java.util.Objects.requireNonNull(access);
         String name = service.serviceName();
         publishService(service, true);
+        bootFeeds.remove(name);
         if (isStarted() && registeredServices.get(name) == service) flipServiceUp(name, 1);
     }
 
@@ -1242,7 +1297,7 @@ public class MongooseServer implements MongooseServerController {
         Objects.requireNonNull(access);
         try {
             if (registeredServices.get(service.serviceName()) == service) {
-                // A deferred boot callback failed after the feed was available to subscribers.
+                // Publication itself can fail after registry insertion.
                 flipServiceUp(service.serviceName(), 0);
                 removeService(service.serviceName(), service);
                 return;
@@ -1253,13 +1308,14 @@ public class MongooseServer implements MongooseServerController {
                 finally { service.tearDown(); }
             }
         } finally {
-            serviceLock.lock();
-            try {
-                startingAgents.remove(service.serviceName(), service);
-            } finally {
-                serviceLock.unlock();
-            }
+            releaseReservation(service);
         }
+    }
+
+    private void releaseReservation(Service<?> service) {
+        serviceLock.lock();
+        try { startingAgents.remove(service.serviceName(), service); }
+        finally { serviceLock.unlock(); }
     }
 
     /**

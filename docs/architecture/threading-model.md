@@ -78,18 +78,26 @@ thread. Managed workers finish startup before publication for injection. They
 cannot depend on a later sibling during startup. A strict delegate's `onStart`
 can run before an ordinary sibling registered earlier.
 
-Managed feeds at boot are visible for subscription after `onStart`. The owner
-runs their `startComplete` after the group startup signal and before the first
-feed turn, including when shutdown overtakes that turn. This lets file caches,
-custom feeds and startup status reports reach boot subscribers. A failure
-withdraws the feed and closes its delegate without retrying the callback.
+At boot, managed feeds bind their publishers before processors start. After
+`onStart`, Fluxtion's `SubscriptionManagerNode` receives a subscription-only
+binding. Keyed readers use the publisher directly. Custom subscription managers
+must arrange early subscriptions themselves if they need startup replay.
+The owner runs `startComplete` after the group startup signal and before the
+first feed turn, including when shutdown overtakes that turn. Only successful
+completion makes the feed available for general dependency injection. Failure
+revokes the subscription binding and closes the delegate without retrying the
+callback.
 Runtime additions still complete before publication. A failed managed feed that
 has bound a publisher reserves that name until restart. After boot, add a strict
 source only to a running dedicated group or a configured co-host.
 An immediate host mailbox refusal discards pre-staged items before returning
 the source for retry. Further offers are refused until the next managed
 registration, which starts with empty staging. Ordinary registration of a
-fenced source is refused.
+pending, managed or fenced in-memory source is refused.
+
+If a strict owner exits before acknowledging the input drain, it attempts to
+fence admission when closing on its own thread. Shutdown reports unconfirmed
+replies even when the owner exited silently on interruption.
 
 Shutdown installs the removal sequence on the owner. The processor changes its guest
 callback only when the active set changes. Each new group waits for the local

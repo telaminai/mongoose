@@ -46,12 +46,13 @@ final class CoHostedServiceGroup {
             reserved = true;
             owner.prepare(service, true);
             service.delegate().onStart();
-            // Boot feeds must be discoverable for subscriptions before they replay.
-            // Workers and runtime additions still complete privately.
-            boolean bootFeed = service.exportedService().instance() instanceof EventSource<?> && !owner.startupComplete();
-            if (!bootFeed) service.exportedService().startComplete();
-            owner.publish(service);
-            if (bootFeed) bootSources.addLast(service);
+            // Flow binding is already installed. Keep the service private until replay succeeds.
+            if (service.exportedService().instance() instanceof EventSource<?> && !owner.startupComplete()) {
+                owner.stageBootFeed(service);
+                bootSources.addLast(service);
+            } else {
+                complete(service);
+            }
             active.add(service);
             if (service.exportedService().instance() instanceof DrainingEventSource source) drain.started(source);
         } catch (RuntimeException | Error failed) {
@@ -60,14 +61,20 @@ final class CoHostedServiceGroup {
         }
     }
 
+    private void complete(ServiceAgent<?> service) {
+        service.exportedService().startComplete();
+        owner.publish(service);
+    }
+
     // Called only on the owner, including when shutdown overtakes the first turn.
     void completeBootSources() {
         while (!bootSources.isEmpty()) {
             var service = bootSources.removeFirst();
             try {
                 if (!owner.startupComplete()) throw new IllegalStateException("stopped before source startup");
-                service.exportedService().startComplete();
+                complete(service);
             } catch (RuntimeException | Error failure) {
+                owner.retireBootFeed(service);
                 active.removeIf(candidate -> candidate == service);
                 if (service.exportedService().instance() instanceof DrainingEventSource source) drain.failed(source);
                 owner.activationFailed(service, failure, true);
@@ -105,6 +112,7 @@ final class CoHostedServiceGroup {
                 i++;
                 continue;
             }
+            if (bootSources.removeIf(candidate -> candidate == service)) owner.retireBootFeed(service);
             active.remove(i);
             if (i < next) next--;
             owner.closeDelegate(service);

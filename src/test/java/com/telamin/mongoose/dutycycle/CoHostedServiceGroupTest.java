@@ -530,6 +530,47 @@ class CoHostedServiceGroupTest {
     }
 
     private void verifyFullMailbox(boolean competing) throws Exception {
+        verifyBlockedHost(competing, true);
+    }
+
+    @Test
+    void pendingManagedClaimRejectsOrdinaryAlias() throws Exception {
+        verifyBlockedHost(false, false);
+    }
+
+    @Test
+    void queuedOrdinarySourceCannotAcquireASecondManagedOwner() throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var ordinary = new ComposingServiceAgent("ordinary", flow, server,
+                new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        var shared = new ComposingServiceAgent("shared", flow, server,
+                new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        shared.coHostedBy("pg");
+        var source = new RecordingSource();
+        source.setName("web");
+        var idle = new SleepingMillisIdleStrategy(1);
+        try {
+            ordinary.onStart();
+            ordinary.startComplete();
+            ordinary.registerServer(EventFeedConfig.builder().instance(source).name("web")
+                    .agent("ordinary", idle).build().toServiceAgent());
+            // The ordinary owner has accepted the command but has not taken its next turn.
+            var alias = EventFeedConfig.builder().instance(source).name("alias")
+                    .agent("shared", idle).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> shared.registerServer(alias));
+            source.offer("accepted");
+            for (int i = 0; i < 3; i++) ordinary.doWork();
+            assertEquals(1, StagedInput.of(source).published());
+            assertEquals(0, StagedInput.of(source).discarded());
+        } finally {
+            shared.onClose();
+            ordinary.onClose();
+            server.shutdown();
+        }
+    }
+
+    private void verifyBlockedHost(boolean competing, boolean fillMailbox) throws Exception {
         var server = MongooseServer.bootServer(MongooseServerConfig.builder()
                 .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg")
                         .put("p", new EventProcessorConfig(new ObjectEventHandlerNode() { })).build())
@@ -554,11 +595,23 @@ class CoHostedServiceGroupTest {
             });
             assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
             var drained = new java.util.concurrent.CountDownLatch(driver.capacity());
-            for (int i = 0; i < driver.capacity(); ++i) submit.accept(drained::countDown);
+            if (fillMailbox) {
+                for (int i = 0; i < driver.capacity(); ++i) submit.accept(drained::countDown);
+            }
             var source = new RecordingSource();
             source.setName("web");
             var service = EventFeedConfig.builder().instance(source).name("web").broadcast(true)
                     .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            if (!fillMailbox) {
+                server.registerWorkerService(service);
+                source.offer("accepted");
+                assertThrows(IllegalStateException.class, () -> server.registerEventSource("alias", source));
+                assertFalse(server.registeredServices().containsKey("alias"));
+                release.countDown();
+                await(() -> StagedInput.of(source).published() == 1, "original registration publishes");
+                assertEquals(0, StagedInput.of(source).discarded());
+                return;
+            }
             class Buffer extends com.telamin.mongoose.service.pool.impl.BasePoolAware {}
             var resets = new java.util.concurrent.atomic.AtomicInteger();
             var pools = com.telamin.mongoose.service.pool.impl.Pools.SHARED;
@@ -1549,7 +1602,7 @@ class CoHostedServiceGroupTest {
         assertEquals(1, strict.stops.get());
     }
 
-    private MongooseServer bootSource(com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService<String> source,
+    private <T> MongooseServer bootSource(com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService<T> source,
                                       boolean shared) {
         var idle = new SleepingMillisIdleStrategy(1);
         source.setName("web");
@@ -1618,6 +1671,43 @@ class CoHostedServiceGroupTest {
     }
 
     @Test
+    void liveReaderReceivesBootCacheAlongsideReplayedProcessor() throws Exception {
+        var idle = new SleepingMillisIdleStrategy(1);
+        var historicalEvents = new CopyOnWriteArrayList<String>();
+        var historical = new ObjectEventHandlerNode() {
+            @Override public void start() { getContext().subscribeToNamedFeed("web"); }
+            @Override protected boolean handleEvent(Object event) {
+                return event instanceof String value && historicalEvents.add(value);
+            }
+        };
+        var replay = com.telamin.mongoose.replay.ReplayConfig.replay(Set.of("historical"),
+                java.util.Map.of(), null, new com.telamin.mongoose.replay.InMemoryReplayStore());
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().replay(replay)
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg").idleStrategy(idle)
+                        .put("historical", new EventProcessorConfig(historical))
+                        .put("live", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(new StartupSource()).name("web").broadcast(true)
+                        .agent("source", idle).build())
+                .addThread(ThreadConfig.builder().agentName("source").coHostProcessorGroup("pg").build())
+                .build(), rec -> {});
+        try {
+            await(() -> EVENTS.contains("live"), "live reader received startup and first turn");
+        } finally { assertTrue(server.shutdown().complete()); }
+        assertEquals(List.of("cached", "completion", "live"), EVENTS);
+        assertTrue(historicalEvents.isEmpty(), "replayed processor received live input");
+    }
+
+    public static class DependentSource extends StartupSource {
+        public volatile Object dependency;
+        public volatile boolean tick;
+        @com.telamin.fluxtion.runtime.annotations.runtime.ServiceRegistered
+        public void injected(com.telamin.fluxtion.runtime.input.NamedFeed feed, String name) {
+            if (name.equals("web")) dependency = feed;
+        }
+        public int doWork() { tick = true; return 0; }
+    }
+
+    @Test
     void failedBootCompletionWithdrawsSourceAndNeverRunsIt() throws Exception {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         var closes = new java.util.concurrent.atomic.AtomicInteger();
@@ -1630,13 +1720,52 @@ class CoHostedServiceGroupTest {
             public int doWork() { return ticks.incrementAndGet(); }
             public void onClose() { closes.incrementAndGet(); }
         };
-        var server = bootSource(source, true);
+        var idle = new SleepingMillisIdleStrategy(1);
+        var sibling = new DependentSource();
+        sibling.setName("second");
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg").idleStrategy(idle)
+                        .put("reader", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                        .agent("source", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(sibling).name("second").broadcast(true)
+                        .agent("source", idle).build())
+                .addThread(ThreadConfig.builder().agentName("source").coHostProcessorGroup("pg").build())
+                .build(), rec -> {});
         try {
-            await(() -> closes.get() != 0 && !server.registeredServices().containsKey("web"),
-                    "failed source withdrawn");
+            await(() -> sibling.tick && closes.get() != 0 && !server.registeredServices().containsKey("web"),
+                    "failed source withdrawn and sibling running");
+            assertNull(sibling.dependency, "sibling retained a failed feed");
         } finally { assertTrue(server.shutdown().complete()); }
         assertEquals(1, calls.get());
         assertEquals(1, closes.get());
         assertEquals(0, ticks.get());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void interruptedStrictOwnerCannotReportCleanShutdown(boolean shared) throws Exception {
+        var source = new AnsweringSource() {
+            volatile boolean trigger;
+            volatile Thread owner;
+            @Override public int doWork() throws Exception {
+                if (!trigger) return super.doWork();
+                owner = Thread.currentThread();
+                unwritten.set(1);
+                if (!shared) throw new InterruptedException();
+                owner.interrupt();
+                return 0;
+            }
+        };
+        var server = bootSource(source, shared);
+        try {
+            source.trigger = true;
+            await(() -> source.closed, "interrupted source closed");
+        } finally { server.shutdown(); }
+        assertEquals(1, source.unwritten.get());
+        assertSame(source.owner, source.stoppedAdmittingOn);
+        var report = server.lastShutdownReport();
+        assertTrue(report.warnings().contains("source: replies not confirmed flushed"), report.toString());
+        assertEquals(report, server.shutdownReport());
     }
 }

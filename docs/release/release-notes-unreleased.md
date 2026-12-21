@@ -8,16 +8,19 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   placement, push overload and shutdown restrictions. Existing groups keep separate
   threads by default. A shared owner does not spin on full queues.
 - At boot, co-hosted and strict feeds are available for subscriptions before
-  their owner calls `startComplete()`. Cached input and completion-time events
-  then reach boot subscribers. The local reader barrier covers readers pending
+  their owner calls `startComplete()`. Fluxtion boot subscribers receive cached
+  input and completion-time events. General service injection waits for successful
+  completion. Custom subscription managers need their own early binding. The local reader barrier covers readers pending
   at the first guest turn. Later subscriptions and remote readers are outside it.
 - Managed workers complete before publication. A strict source may start before
   an ordinary sibling registered earlier. Avoid dependencies on later siblings.
 - Keep ordinary readers that require `stop()` to unblock away from strict groups.
   An owner blocked in such a reader cannot acknowledge shutdown, even on retry.
 - An initial full-mailbox refusal discards staged input and fences the source.
-  Retry through managed registration. Ordinary registration of the fenced
-  instance is rejected.
+  Retry through managed registration. Ordinary aliases of a pending, managed
+  or fenced in-memory feed are rejected.
+- Interrupted strict owners closing before input drain confirmation now report
+  unconfirmed replies, on both dedicated and shared threads.
 - Plain co-hosted in-memory feeds attempt publication for half the shutdown removal
   budget, then discard and count unpublished staging;
   published queues still drain. Use `StagedInput.of(source).tryOffer(item)` to handle refusal without an exception.

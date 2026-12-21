@@ -34,6 +34,8 @@ public final class StagedInput<T> {
     };
 
     private volatile Policy policy = PENDING;
+    // An accepted ordinary mailbox entry owns its delegate before start() opens the policy.
+    private int ordinaryClaims;
 
     private static class Policy {
         <E> boolean offer(StagedInput<E> input, E item) {
@@ -65,7 +67,7 @@ public final class StagedInput<T> {
         volatile Thread owner;
         volatile long cutoff = -1;
         volatile boolean discarding;
-        boolean claimed;
+        volatile boolean claimed;
         long deadline;
         volatile boolean timed;
         final AtomicLong discarded = new AtomicLong();
@@ -104,7 +106,7 @@ public final class StagedInput<T> {
     /** A source can have only one pending or live managed registration, across groups. */
     public synchronized void claim(ManagedAccess access) {
         Objects.requireNonNull(access);
-        if (policy == OPEN || managed().claimed) throw new IllegalStateException("input already owned");
+        if (ordinaryClaims != 0 || policy == OPEN || managed().claimed) throw new IllegalStateException("input already owned");
         synchronized (pending) {
             // A refused initial attachment remains fenced until explicit re-registration.
             if (cutoff() >= 0) {
@@ -122,10 +124,25 @@ public final class StagedInput<T> {
         managed().claimed = false;
     }
 
+    public synchronized void claimOrdinary(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        checkOrdinary();
+        ordinaryClaims++;
+    }
+
+    public synchronized void ordinaryOfferRefused(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        ordinaryClaims--;
+    }
+
     /** A refused managed source needs a fresh managed claim to reopen admission. */
     public static void checkOrdinaryRegistration(Object instance) {
-        if (instance instanceof InMemoryEventSource<?> source && source.staging.cutoff() >= 0) {
-            throw new IllegalStateException("cannot register a fenced in-memory source as an ordinary feed");
+        if (instance instanceof InMemoryEventSource<?> source) source.staging.checkOrdinary();
+    }
+
+    private void checkOrdinary() {
+        if (policy instanceof Gate gate && (gate.claimed || gate.cutoff >= 0)) {
+            throw new IllegalStateException("cannot register a managed or fenced in-memory source as an ordinary feed");
         }
     }
 
