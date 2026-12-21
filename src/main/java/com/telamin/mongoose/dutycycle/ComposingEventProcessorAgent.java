@@ -195,6 +195,18 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         Guest(ComposingServiceAgent group) { this.group = group; }
     }
 
+    public boolean inlineReady(EventQueueToEventProcessorAgent reader) {
+        return Thread.currentThread() == agentThread && executingGuest != null
+                && coHostsRunning.length == 1 && !coHostsRunning[0].fenced
+                && coHostsRunning[0].group == executingGuest
+                && !closed && !processorsReleased.isDone() && !deadControlFenced
+                && terminalProcessorFailure == null
+                && control.state() != ControlDriver.GroupState.DEAD
+                && queueReadersToAdd.isEmpty() && queueReadersToRemove.isEmpty()
+                && registeredEventProcessors.size() == 1 && queueProcessorMap.size() == 1
+                && queueProcessorMap.containsValue(reader) && reader.inlineReady();
+    }
+
     private ComposingServiceAgent executingGuest;
     private final Map<String, Guest> coHostsByName = new java.util.LinkedHashMap<>();
     /** The running ones, whose duty cycle runs each turn: a snapshot, read by introspection and the server's stop. */

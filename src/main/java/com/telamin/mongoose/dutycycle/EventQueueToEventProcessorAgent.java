@@ -102,9 +102,16 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
         logger = Logger.getLogger("EventQueueToEventProcessorAgent." + name);
     }
 
+    private boolean inlineStarted;
+    boolean inlineReady() {
+        return inlineStarted && !failureFenced && !drainDisabled && terminalFailure == null
+                && recorder == null && subscribed.size() == 1;
+    }
+
     @Override
     public void onStart() {
         logger.info("start");
+        inlineStarted = true;
     }
 
     @Override
@@ -700,6 +707,7 @@ public class EventQueueToEventProcessorAgent implements EventQueueToEventProcess
 
     @Override
     public void onClose() {
+        inlineStarted = false;
         logger.info("onClose");
         if (!ownsBacklog.getAsBoolean()) return;
         // Its producer has been detached (or stopped at server shutdown). Discarding the reader must release the

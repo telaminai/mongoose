@@ -679,7 +679,12 @@ public class EventFlowManager {
 
         // create or re-use a target queue
         EventSourceKey_Subscriber<T> keySubscriber = new EventSourceKey_Subscriber<>(eventSourceKey, subscriber);
-        OneToOneConcurrentArrayQueue<Object> eventQueue = getOrCreateSubscriberQueue(keySubscriber);
+        OneToOneConcurrentArrayQueue<Object> eventQueue =
+                sourcePublisher.eventSource() instanceof InlineBinary
+                && subscriber instanceof com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent owner
+                && replayConfig.mode() == ReplayConfig.Mode.OFF && type == CallBackType.ON_EVENT_CALL_BACK
+                ? subscriberKeyToQueueMap.computeIfAbsent(keySubscriber, k -> new InlineTarget(owner))
+                : getOrCreateSubscriberQueue(keySubscriber);
 
         // add as a target to the source
         String name = buildSubscriptionName(subscriber, eventSourceKey, type);
@@ -782,6 +787,7 @@ public class EventFlowManager {
                 .withBindingGuard(queuePublisher::checkBindingChange)
                 .withBacklogOwnership(drainOnClose::get)
                 .withDispatchedCounter(dispatched).withCompletionFailureCounter(queuePublisher::completionFailed);
+        if (eventQueue instanceof InlineTarget inline) inline.bind(reader);
         queuePublisher.bindContainment(name, () -> reader.failureFenced()
                 || (subscriber instanceof com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent group
                     && group.control().state() == com.telamin.mongoose.control.ControlDriver.GroupState.DEAD),

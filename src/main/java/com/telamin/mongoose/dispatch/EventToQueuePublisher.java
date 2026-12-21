@@ -1592,6 +1592,35 @@ public class EventToQueuePublisher<T> {
         return pausedCount;
     }
 
+    /** Lab only. True means owner-slot admission, NOT processor completion.
+     * False means normal publication, never retry. No calling application code out of turn. */
+    public boolean publishInline(T item) {
+        if (item instanceof byte[] && sharedOwner == Thread.currentThread() && !Thread.holdsLock(publishLock)) {
+            yieldToSubscriberChanges();
+            synchronized (publishLock) {
+                if (startComplete && !cacheEventLog && !committing && blockingTargets == 0
+                        && journal == null && committer == null && pendingAcks == null
+                        && dataMapper == InlineBinary.PASS
+                        && dispatchTargets.length == 1
+                        && dispatchTargets[0].targetQueue() instanceof InlineTarget target) {
+                    Object mapped = mapItemSafely(item, "publish");
+                    if (mapped == null) return false;
+                    return commit(item, mapped, false, null, target);
+                }
+            }
+        }
+        publish(item);
+        return false;
+    }
+
+    /** Owner-thread diagnostic, read after consumption with a stable binding. */
+    public long inlineConsumed() {
+        synchronized (publishLock) {
+            return dispatchTargets.length == 1 && dispatchTargets[0].targetQueue() instanceof InlineTarget target
+                    ? target.consumed() : 0;
+        }
+    }
+
     public void publish(T itemToPublish) {
         if (itemToPublish == null) {
             log.info("itemToPublish is null");
@@ -2036,6 +2065,10 @@ public class EventToQueuePublisher<T> {
     }
 
     private void commit(Object itemToPublish, Object mappedItem, boolean positioned, Object position) {
+        commit(itemToPublish, mappedItem, positioned, position, null);
+    }
+
+    private boolean commit(Object itemToPublish, Object mappedItem, boolean positioned, Object position, InlineTarget target) {
         // the publisher's own reference to a pooled item (the one acquire handed over), held until every queue holds
         // its own: released first, the first consumer to finish could return it to the pool while it was still being
         // offered to the next queue (#54). Released last, it returns the item when no queue took it
@@ -2064,10 +2097,10 @@ public class EventToQueuePublisher<T> {
                 // A push cannot force an earlier positioned item through a full PAUSE queue.
                 // Drop the push, not the backlog; a tryPublish already flushed it before admission.
                 if (!dispatchCached(CacheFlush.ALL)) {
-                    for (NamedQueue target : targetQueues) {
-                        recordDrop(target, sequenceNumber, "push blocked by positioned cache backlog");
+                    for (NamedQueue blocked : targetQueues) {
+                        recordDrop(blocked, sequenceNumber, "push blocked by positioned cache backlog");
                     }
-                    return;
+                    return false;
                 }
                 if (retain) {
                     // Store a detached snapshot in the cache to avoid retaining pooled instances: the cache holds no
@@ -2082,7 +2115,14 @@ public class EventToQueuePublisher<T> {
                 }
             }
 
+            if (target != null && itemToPublish == mappedItem && mappedItem instanceof byte[] bytes
+                    && !cache && committer == null && journal == null && pendingAcks == null && blockingTargets == 0
+                    && dispatchTargets.length == 1 && dispatchTargets[0].targetQueue() == target
+                    && (eventWrapStrategy == EventSource.EventWrapStrategy.SUBSCRIPTION_NOWRAP
+                        || eventWrapStrategy == EventSource.EventWrapStrategy.BROADCAST_NOWRAP)
+                    && target.transfer(bytes)) return true;
             dispatch(mappedItem, sequenceNumber, position);
+            return false;
         } finally {
             if (publisherRef != null) {
                 publisherRef.releaseReference();
