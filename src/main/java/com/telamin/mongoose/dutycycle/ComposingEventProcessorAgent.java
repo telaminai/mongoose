@@ -45,6 +45,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -159,7 +160,8 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
      */
     private final java.util.Map<DataFlow, java.util.Set<Service<?>>> servicesDelivered = new java.util.IdentityHashMap<>();
     /** mongoose#55: readers whose last listener left, waiting for the composite to take them out. Agent thread only. */
-    private final List<EventQueueToEventProcessor> queueReadersToRemove = new ArrayList<>();
+    private final List<org.agrona.concurrent.Agent> queueReadersToRemove = new ArrayList<>();
+    private final Map<EventQueueToEventProcessor, org.agrona.concurrent.Agent> guardedReaders = new java.util.IdentityHashMap<>();
     private final MongooseServer mongooseServer;
     private final DeadWheelScheduler scheduler;
     private final Service<SchedulerService> schedulerService;
@@ -175,16 +177,48 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private volatile Thread agentThread;
     /** mongoose#46: set as the group closes; hand-offs are refused after it. */
     private volatile boolean closed;
+
+    // ---------------------------------------------------------------- co-hosted service groups
+    // A service agent group configured with ThreadConfig.coHostProcessorGroup = this group runs on this thread, at one
+    // fixed point of each duty cycle: after the control mailbox, before the queue readers. Its event sources publish
+    // to their queues as usual, so delivery, replay muting, quarantine fencing and recording are unchanged; the event
+    // is read by this group's queue readers in the same duty cycle, with no thread hand-off. Whether one starts, is
+    // detached or is closed is the control processor's decision (CoHostRules); this class performs those effects.
+    private static final Set<EventQueueToEventProcessor> READY = Set.of();
+    /** Owner-only state. Old dispatch snapshots see a reentrant detach through the same entry. */
+    private static final class Guest {
+        final ComposingServiceAgent group;
+        boolean fenced;
+        Throwable readerFailure;
+        Set<EventQueueToEventProcessor> initialReaders;
+
+        Guest(ComposingServiceAgent group) { this.group = group; }
+    }
+
+    private ComposingServiceAgent executingGuest;
+    private final Map<String, Guest> coHostsByName = new java.util.LinkedHashMap<>();
+    /** The running ones, whose duty cycle runs each turn: a snapshot, read by introspection and the server's stop. */
+    private volatile Guest[] coHostsRunning = new Guest[0];
+    // Updated only by the owner as control effects change the active set.
+    private static final java.util.function.IntSupplier NO_GUESTS = () -> 0;
+    private java.util.function.IntSupplier guestTurn = NO_GUESTS;
     /** Closed prevents new hand-offs; cleanup completion is separate because a cleanup callback may fail fatally. */
     private boolean deathCleanupComplete;
     /** Without a server: isolate a start failure in onStart instead of failing the group's start (review of #66). */
     private volatile boolean isolateStartFailuresAtBoot;
     /** True only while onStart applies the requests accepted before the group started. Agent thread only. */
     private boolean bootDraining;
+    private Runnable configuredFeedsReady;
+
+    /** Boot snapshot only: configured sources across groups must precede keyed subscriptions. */
+    public void beforeProcessorStart(Runnable configuredFeedsReady) {
+        this.configuredFeedsReady = configuredFeedsReady;
+    }
     /** Whether a boot start failure fails the group's start (else it is isolated and reported). Agent thread only. */
     private boolean bootFailFast;
     /** The first boot processor whose start failed, and why. Agent thread only. */
     private String bootFailureName;
+    private boolean coHostBootFailure;
     private Throwable bootFailure;
     /** Why the last BuildAndStart failed, for the boot failure report. Agent thread only. */
     private Throwable lastStartFailure;
@@ -266,7 +300,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         scheduler.setProcessorFailureHandler(this::isolateFailedProcessor);
         this.eventsProcessedCounter = eventFlowManager.getCountersService().agentEventsCounter(roleName);
         this.idleCyclesCounter = eventFlowManager.getCountersService().agentIdleCyclesCounter(roleName);
-        this.control = new ControlDriver(roleName, CONTROL_QUEUE_CAPACITY, this, new ControlAuditSink(controlAuditCapacity()));
+        this.control = new ControlDriver(roleName, CONTROL_QUEUE_CAPACITY, this, new ControlAuditSink(controlAuditCapacity()),
+                input -> executingGuest != null && (input instanceof com.telamin.mongoose.control.event.CloseIntent
+                        || input instanceof com.telamin.mongoose.control.event.CoHostFailedIntent failed
+                        && executingGuest.roleName().equals(failed.name())));
         this.control.onOrphanCompletion(this::orphanCompletion);
         // a control request is in the processor's input order only on this group's own agent thread (fix review 7)
         java.util.function.BooleanSupplier ownThread = () -> {
@@ -589,6 +626,14 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             int boot = control.queued();
             bootDraining = true;
             try {
+                if (configuredFeedsReady != null) {
+                    while (boot > 0 && bootFailure == null && control.nextIsCoHost()) {
+                        control.drain(1, Long.MAX_VALUE);
+                        boot--;
+                    }
+                    if (bootFailure == null) configuredFeedsReady.run();
+                    configuredFeedsReady = null;
+                }
                 for (int i = 0; i < boot && bootFailure == null; i++) {
                     control.drain(1, Long.MAX_VALUE);
                 }
@@ -599,6 +644,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 Throwable cause = bootFailure;
                 String name = bootFailureName;
                 bootFailure = null;
+                if (coHostBootFailure) {
+                    throw new IllegalStateException("co-hosted service group '" + name
+                            + "' failed to start on '" + roleName() + "'", cause);
+                }
                 throw new ProcessorStartException(roleName(), name, cause);   // reported once, by the agent's error handler
             }
             if (terminalProcessorFailure != null) throw terminalProcessorFailure;
@@ -627,6 +676,8 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 idleCyclesCounter.increment();
                 return 0;
             }
+            int coHostWork = guestTurn.getAsInt();
+            if (deadControlFenced) return 0;
             checkQueueReaders();
             work += super.doWork();
             if (replayer != null) work += replayer.doWork();
@@ -636,10 +687,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             //               about to spin / yield / park.
             if (work > 0) {
                 eventsProcessedCounter.increment();
-            } else {
+            } else if (coHostWork == 0) {
                 idleCyclesCounter.increment();
             }
-            return work;
+            return work + coHostWork;      // co-hosted work keeps the shared idle strategy awake; it is not counted as events
         } catch (ProcessorDispatchException fatal) {
             terminateFailedProcessor(fatal);
             throw fatal;
@@ -660,6 +711,11 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private void fenceDeadControlPlane() {
         if (deadControlFenced) return;
         deadControlFenced = true;
+        // containment, as for the processors: a co-hosted group's duty cycle no longer runs; it is closed when the group
+        // closes or is cleaned up after death, which release what the dead control plane could not
+        coHostsByName.values().forEach(guest -> guest.fenced = true);
+        refreshCoHostsRunning();
+        coHostsByName.values().forEach(guest -> guest.group.contained());
         List<String> fenced = new ArrayList<>();
         for (NamedEventProcessor named : new ArrayList<>(registeredEventProcessors.values())) {
             try {
@@ -736,6 +792,266 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     }
 
     /**
+     * Ask this group to run service agent group {@code serviceGroup} on its thread (ThreadConfig.coHostProcessorGroup).
+     * The control processor decides: started when applied (a failed start at boot fails the boot, as for a processor),
+     * refused once the group is closing. Sent before the group starts, it is applied in the boot drain. Any thread.
+     *
+     * @return the request, whose reply completes once the group has started or been refused
+     */
+    public ControlRequest coHost(ComposingServiceAgent serviceGroup) {
+        Objects.requireNonNull(serviceGroup, "serviceGroup");
+        serviceGroup.coHostedBy(roleName());
+        String name = serviceGroup.roleName();
+        ControlRequest request = new ControlRequest(ControlRequest.Kind.CO_HOST, "co-host " + name,
+                id -> new com.telamin.mongoose.control.event.CoHostIntent(id, name, bootDraining, bootFailFast), serviceGroup);
+        request.onUnapplied(serviceGroup::terminated);      // refused or swept unapplied: its services read down
+        // Attachment can be requested while another group is being configured. Never wait on its mailbox.
+        return control.send(request, System.nanoTime());
+    }
+
+    /** The service groups whose duty cycle runs on this thread, in attach order. */
+    public List<String> coHostedGroupNames() {
+        return java.util.Arrays.stream(coHostsRunning).map(guest -> guest.group.roleName()).toList();
+    }
+
+    /** Whether co-hosted group {@code name}'s duty cycle still runs on this thread. Any thread. */
+    public boolean runsCoHost(String name) {
+        for (Guest guest : coHostsRunning) if (guest.group.roleName().equals(name)) return true;
+        return false;
+    }
+
+    private void refreshCoHostsRunning() {
+        var running = coHostsByName.values().stream().filter(guest -> !guest.fenced).toArray(Guest[]::new);
+        guestTurn = running.length == 0 ? NO_GUESTS : () -> runCoHosts(running);
+        coHostsRunning = running;
+    }
+
+    /**
+     * Agent thread, outside every processor event cycle: one duty cycle of each running co-hosted group. As its own
+     * AgentRunner would: an Exception is reported and the group runs on (DynamicCompositeAgent resumes after the agent
+     * that threw); an AgentTerminationException or an Error that is not the VM's ends it, reported to the control
+     * processor, which decides; a VirtualMachineError ends this thread.
+     */
+    private int runCoHosts(Guest[] running) {
+        int work = 0;
+        for (Guest guest : running) {
+            if (guest.fenced || (guest.readerFailure == null && !readersReady(guest, running))) continue;
+            ComposingServiceAgent hosted = guest.group;
+            Throwable ended = guest.readerFailure;
+            try {
+                executingGuest = hosted;
+                if (ended == null) work += hosted.doWork();
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (org.agrona.concurrent.AgentTerminationException | Error terminal) {
+                ended = terminal;
+            } catch (Throwable failed) {
+                if (failed instanceof InterruptedException || failed instanceof java.nio.channels.ClosedByInterruptException) {
+                    ended = failed;      // its own AgentRunner would stop on these: that group ends, this thread runs on
+                } else {
+                    com.telamin.mongoose.service.error.ErrorReporting.report("ComposingEventProcessorAgent",
+                            "co-hosted service group '" + hosted.roleName() + "' threw on processor group '" + roleName()
+                                    + "'; it runs on", failed, com.telamin.mongoose.service.error.ErrorEvent.Severity.WARNING);
+                }
+            } finally {
+                executingGuest = null;
+            }
+            if (ended != null) {
+                hosted.terminated();
+                Throwable cause = ended;
+                control.applyNow(new ControlRequest(ControlRequest.Kind.CO_HOST, "co-host ended " + hosted.roleName(),
+                        id -> new com.telamin.mongoose.control.event.CoHostFailedIntent(id, hosted.roleName(),
+                                String.valueOf(cause)), cause));
+                if (!guest.fenced) {
+                    // not decided (the group is closing or its control plane ended): contained, never run again; it
+                    // is closed with the group
+                    guest.fenced = true;
+                    refreshCoHostsRunning();
+                }
+            }
+            if (control.state() == ControlDriver.GroupState.DEAD) {
+                fenceDeadControlPlane();
+                break;
+            }
+        }
+        return work;
+    }
+
+    // Agrona installs one reader per turn in FIFO order. Capture the pending
+    // prefix after control dispatch, including subscriptions made during boot.
+    // Once its head is outside that prefix, every original reader was installed
+    // or cancelled. Later subscriptions must never extend the wait.
+    private boolean readersReady(Guest guest, Guest[] running) {
+        if (guest.initialReaders == READY) return true;
+        if (!queueReadersToAdd.isEmpty()) {
+            if (guest.initialReaders == null) {
+                // Share one immutable-by-convention snapshot across this batch of attachments.
+                Set<EventQueueToEventProcessor> pending = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                pending.addAll(queueReadersToAdd);
+                for (Guest joining : running) {
+                    if (joining.initialReaders == null && !joining.fenced) joining.initialReaders = pending;
+                }
+            }
+            if (guest.initialReaders.contains(queueReadersToAdd.getFirst())) return false;
+        }
+        guest.initialReaders = READY;
+        return true;
+    }
+
+    private EffectResult startCoHost(ControlEffect.StartCoHost effect) {
+        ControlRequest request = control.claimedRequest(effect.requestId());
+        ComposingServiceAgent group = request == null ? null : request.payload();
+        if (group == null) return result(effect, ControlOutcome.FAILED, "no co-hosted group");
+        coHostsByName.put(effect.name(), new Guest(group));
+        try {
+            group.onStart();
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failed) {
+            lastStartFailure = failed;      // whether it fails the boot or is reported is the control processor's decision
+            return result(effect, ControlOutcome.FAILED, String.valueOf(failed));
+        }
+        refreshCoHostsRunning();
+        log.info("co-hosting service group " + effect.name() + " on processor group " + roleName());
+        return result(effect, ControlOutcome.SUCCEEDED, null);
+    }
+
+    // CoHostRules emits normal closes only after this group's processor releases. Other
+    // hosting groups may still use this service in their release callbacks.
+    private final java.util.concurrent.CompletableFuture<Void> processorsReleased = new java.util.concurrent.CompletableFuture<>();
+    private volatile java.util.concurrent.CompletableFuture<Void> peerReleases;
+    private volatile long peerDeadline;
+    private volatile boolean peerWaitFailed;
+    // AgentRunner.close interrupts periodically. Defer that signal until owner cleanup finishes.
+    private boolean restoreInterrupt;
+    private void restoreCloseInterrupt() {
+        if (restoreInterrupt) {
+            restoreInterrupt = false;
+            Thread.currentThread().interrupt();
+        }
+    }
+    public boolean peerWaitFailed() { return peerWaitFailed; }
+    private volatile String coHostCleanupFailure;
+
+    public static void coordinateHostClose(List<ComposingEventProcessorAgent> hosts, long deadline) {
+        if (hosts.size() < 2) return;
+        var all = java.util.concurrent.CompletableFuture.allOf(hosts.stream()
+                .map(h -> h.processorsReleased).toArray(java.util.concurrent.CompletableFuture[]::new));
+        long now = System.nanoTime();
+        // Leave time for physical close and the helper join. Retries must not extend a running wait.
+        long reserve = Math.min(50_000_000L, Math.max(0, deadline - now) / 4);
+        hosts.forEach(h -> {
+            if (h.peerReleases == null) {
+                h.peerDeadline = deadline - reserve;
+                h.peerReleases = all;
+            }
+        });
+    }
+
+    private void releasedBeforeHostClose() {
+        processorsReleased.complete(null);
+        var peers = peerReleases;
+        if (peers == null || peers.isDone() || peerWaitFailed) return;
+        // A peer's stop callback can depend on a worker here. Do not recurse into
+        // control dispatch or run processors; progress only already-owned workers.
+        // A post-death helper may wait, but must not drive another thread's agents.
+        var workers = new java.util.ArrayList<ComposingServiceAgent>();
+        var reportedWorkerFailure = new java.util.HashSet<ComposingServiceAgent>();
+        if (Thread.currentThread() == agentThread) {
+            for (Guest guest : coHostsRunning) workers.add(guest.group);
+        }
+        while (!peers.isDone()) {
+            restoreInterrupt |= Thread.interrupted();
+            if (System.nanoTime() - peerDeadline >= 0) {
+                peerWaitFailed = true;
+                log.warning("closing before peer releases completed: " + roleName());
+                return;
+            }
+            int work = 0;
+            for (var it = workers.iterator(); it.hasNext();) {
+                var worker = it.next();
+                try {
+                    executingGuest = worker;
+                    try { work += worker.progressDuringStop(); }
+                    finally { executingGuest = null; }
+                } catch (VirtualMachineError fatal) {
+                    throw fatal;
+                } catch (Throwable failed) {
+                    if (failed instanceof Error || failed instanceof org.agrona.concurrent.AgentTerminationException
+                            || failed instanceof InterruptedException || failed instanceof java.nio.channels.ClosedByInterruptException) {
+                        it.remove();
+                        worker.terminated();
+                    } else if (!reportedWorkerFailure.add(worker)) continue;
+                    log.log(java.util.logging.Level.WARNING, "worker failed during shutdown: " + worker.roleName(), failed);
+                }
+            }
+            if (work == 0) java.util.concurrent.locks.LockSupport.parkNanos(100_000);
+        }
+    }
+
+    public String coHostCleanupFailure() { return coHostCleanupFailure; }
+
+    private EffectResult closeCoHost(ControlEffect.CloseCoHost effect) {
+        if (effect.started() && effect.failure() == null) releasedBeforeHostClose();
+        Guest guest = coHostsByName.remove(effect.name());
+        if (guest != null) guest.fenced = true;
+        refreshCoHostsRunning();
+        if (!effect.started()) {
+            ControlRequest request = control.claimedRequest(effect.requestId());
+            ComposingServiceAgent refused = request == null ? null : request.payload();
+            if (refused != null) refused.terminated();
+            return result(effect, ControlOutcome.SUCCEEDED, null);
+        }
+        if (guest == null) return result(effect, ControlOutcome.SUCCEEDED, "not running");
+        var group = guest.group;
+        String closeFailure = closeCoHostGroup(group, effect.failure());
+        if (effect.failure() != null) {
+            com.telamin.mongoose.service.error.ErrorReporting.report("ComposingEventProcessorAgent",
+                    "co-hosted service group '" + effect.name() + "' ended on processor group '" + roleName()
+                            + "' and was detached; its services are down; the processor group runs on",
+                    new IllegalStateException(effect.failure()), com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+        }
+        return result(effect, ControlOutcome.SUCCEEDED, closeFailure);
+    }
+
+    /** At most this long, a co-hosted draining source is run after the processors stopped, to write what it answered. */
+    static final long DRAIN_FLUSH_MILLIS = 1_000;
+
+    private String closeCoHostGroup(ComposingServiceAgent group, String abnormal) {
+        try {
+            group.onClose();
+            return group.flushFailed() ? "replies not confirmed flushed" : null;
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable closeFailure) {
+            log.log(java.util.logging.Level.WARNING, "co-hosted service group '" + group.roleName() + "' failed to close",
+                    closeFailure);
+            coHostCleanupFailure = group.roleName() + ": " + closeFailure;
+            return String.valueOf(closeFailure);
+        } finally {
+            if (abnormal != null) group.terminated();     // its services' up gauges drop at once
+        }
+    }
+
+
+    /**
+     * What a dead or wedged control processor could not close: each remaining co-hosted group is closed here, once, and
+     * recorded as a fallback. On the agent thread at close, or after its thread has been joined.
+     */
+    private void closeRemainingCoHosts(String why) {
+        if (coHostsByName.isEmpty()) return;
+        List<String> names = new ArrayList<>(coHostsByName.keySet());
+        coHostsByName.values().forEach(guest -> guest.fenced = true);
+        refreshCoHostsRunning();
+        for (String name : names) {
+            ComposingServiceAgent group = coHostsByName.remove(name).group;
+            String failure = closeCoHostGroup(group, why);
+            control.audit().fallback("CoHostClosed", "group", roleName(), "coHost", name, "reason", why,
+                    "closeFailure", failure);
+        }
+    }
+
+    /**
      * Run {@code work} on this group's thread (mongoose#46): directly when called on it, or when the group has not
      * started yet (then nothing else drives its processors); otherwise sent as a {@code Run} request, applied at the
      * start of a later duty cycle. Refused with an {@link IllegalStateException} once the group has closed. Deprecated
@@ -766,15 +1082,22 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
 
     @Override
     public void onClose() {
+        if (executingGuest != null) throw new IllegalStateException("close inside guest callback");
         closed = true;                                                    // no work is taken after this
         try {
-            control.close();       // every started processor stopped through the control processor, in add order
+            try {
+                control.close();
+            } finally {
+                stopAndTearDownProcessors();
+                releasedBeforeHostClose();
+                closeRemainingCoHosts("processor group " + roleName() + " closed without its control processor");
+                if (Thread.currentThread() == control.agentThread()) com.telamin.mongoose.control.AgentThreads.exit();
+                agentThread = null;
+                log.info("onClose " + roleName());
+                super.onClose();
+            }
         } finally {
-            stopAndTearDownProcessors();   // only what a dead or wedged control processor could not release
-            if (Thread.currentThread() == control.agentThread()) com.telamin.mongoose.control.AgentThreads.exit();
-            agentThread = null;
-            log.info("onClose " + roleName());
-            super.onClose();
+            restoreCloseInterrupt();
         }
     }
 
@@ -803,6 +1126,12 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 ? com.telamin.mongoose.control.event.FailureKind.FAILED_DEAD
                 : com.telamin.mongoose.control.event.FailureKind.FAILED_SHUTDOWN, "group died");
         stopAndTearDownProcessors();
+        try {
+            releasedBeforeHostClose();
+            closeRemainingCoHosts("processor group " + roleName() + " died");
+        } finally {
+            restoreCloseInterrupt();
+        }
         // the dead group's processors are released: so are their names
         registrationsByGeneration.entrySet().removeIf(entry -> {
             ProcessorRegistration registration = entry.getValue();
@@ -869,6 +1198,11 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         }
     }
 
+    private boolean isCoHostRequest(long requestId) {
+        ControlRequest request = control.claimedRequest(requestId);
+        return request != null && request.kind() == ControlRequest.Kind.CO_HOST;
+    }
+
     private EffectResult performEffect(ControlEffect effect) {
         return switch (effect) {
             case ControlEffect.BuildAndStart e -> buildAndStart(e);
@@ -879,17 +1213,27 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             case ControlEffect.RunTask e -> runTask(e);
             case ControlEffect.FailBoot e -> {
                 bootFailure = lastStartFailure != null ? lastStartFailure : new IllegalStateException(e.reason());
+                coHostBootFailure = isCoHostRequest(e.requestId());
                 bootFailureName = e.name() == null ? "<not built>" : e.name();
                 yield result(e, ControlOutcome.SUCCEEDED, null);
             }
             case ControlEffect.ReportFailure e -> {
-                reportProcessorFailure(e.name() == null ? "<not built>" : e.name(), e.what(), lastStartFailure);
+                if (isCoHostRequest(e.requestId())) {
+                    com.telamin.mongoose.service.error.ErrorReporting.report(
+                            "ComposingEventProcessorAgent:" + roleName(),
+                            "co-hosted service group '" + e.name() + "' failed to start on '" + roleName() + "'",
+                            lastStartFailure, com.telamin.mongoose.service.error.ErrorEvent.Severity.ERROR);
+                } else {
+                    reportProcessorFailure(e.name() == null ? "<not built>" : e.name(), e.what(), lastStartFailure);
+                }
                 yield result(e, ControlOutcome.SUCCEEDED, null);
             }
             case ControlEffect.OpenCapture e -> openCapture(e);
             case ControlEffect.InstallCapture e -> installCapture(e);
             case ControlEffect.UninstallCapture e -> uninstallCapture(e);
             case ControlEffect.CloseCapture e -> closeCapture(e);
+            case ControlEffect.StartCoHost e -> startCoHost(e);
+            case ControlEffect.CloseCoHost e -> closeCoHost(e);
             case ControlEffect.Reply e -> {
                 boolean delivered = control.reply(e.requestId(), e.outcome(), e.reason(), e.generation(), e.name(), e.kind());
                 // a delivered reply's result carries the reply's own kind, so the Reply record classifies it
@@ -949,6 +1293,9 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             if (recorder != null) recorder.attach(name, incarnation, eventProcessor);
             if (replayer != null) replayer.attach(name, incarnation, eventProcessor);
             eventProcessor.registerService(schedulerService);
+            if (mongooseServer != null && (replayer == null || !replayer.replays(eventProcessor))) {
+                mongooseServer.subscribeBootFeeds(ManagedAccess.OWNER, eventProcessor);
+            }
             for (Service<?> svc : registeredServices.values()) {
                 // a replayed processor whose stream records this service arriving later gets it there (review of PR 6, 1)
                 if (replayer != null && replayer.defersService(eventProcessor, svc.serviceName())) continue;
@@ -1535,8 +1882,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         // the group's own bookkeeping first, so a failing source cannot leak the reader: a reader not yet added to the
         // composite is simply never added; one already in it is taken out
         if (!queueReadersToAdd.remove(reader)) {
-            queueReadersToRemove.add(reader);
+            var guarded = guardedReaders.remove(reader);
+            queueReadersToRemove.add(guarded == null ? reader : guarded);
         } else {
+            guardedReaders.remove(reader);
             // Never added to the composite, so no later composite removal will close it and release its backlog.
             reader.onClose();
         }
@@ -1680,10 +2029,36 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         this.isolateStartFailuresAtBoot = isolateStartFailuresAtBoot;
     }
 
+    // Agrona accepts an addition before it calls onStart. Only a reader needed by a
+    // joining guest needs a start observer. Keep the original reader for subscriptions.
+    private org.agrona.concurrent.Agent observeStart(EventQueueToEventProcessor reader) {
+        for (Guest guest : coHostsRunning) {
+            if (guest.initialReaders == null || !guest.initialReaders.contains(reader)) continue;
+            return guardedReaders.computeIfAbsent(reader, key -> new org.agrona.concurrent.Agent() {
+                public String roleName() { return key.roleName(); }
+                public int doWork() throws Exception { return key.doWork(); }
+                public void onClose() { key.onClose(); }
+                public void onStart() {
+                    try {
+                        key.onStart();
+                    } catch (RuntimeException | Error failed) {
+                        for (Guest joining : coHostsRunning) {
+                            if (joining.initialReaders != null && joining.initialReaders.contains(key)) {
+                                joining.readerFailure = failed;
+                            }
+                        }
+                        throw failed;
+                    }
+                }
+            });
+        }
+        return reader;
+    }
+
     /** Readers joining and leaving the composite: one of each per duty cycle, as the composite takes them. */
     private void checkQueueReaders() {
         if (!queueReadersToAdd.isEmpty()) {
-            if (status() == Status.ACTIVE && tryAdd(queueReadersToAdd.get(0))) {
+            if (status() == Status.ACTIVE && tryAdd(observeStart(queueReadersToAdd.getFirst()))) {
                 queueReadersToAdd.remove(0);
             }
         }

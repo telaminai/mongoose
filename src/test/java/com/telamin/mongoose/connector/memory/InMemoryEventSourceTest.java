@@ -13,9 +13,143 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+
+import static com.telamin.mongoose.dutycycle.TestOwner.ACCESS;
+import static org.junit.jupiter.api.Assertions.*;
 import java.util.stream.Collectors;
 
 class InMemoryEventSourceTest {
+    @Test
+    void sharedPublisherCannotBeReboundToAnotherFeed() {
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var source = new InMemoryEventSource<>();
+        var publisher = flow.registerEventSource("shared", source);
+        flow.bindSharedOwner(ACCESS, source);
+        assertThrows(IllegalStateException.class,
+                () -> flow.registerEventSource("shared", new InMemoryEventSource<>()));
+        assertSame(publisher, flow.registerEventSource("shared", source));
+    }
+
+    @Test
+    void aSharedPipeAcceptsFromTwoOtherThreadsAndPublishesOnOwner() throws Exception {
+        var pipe = com.telamin.mongoose.connector.memory.HandlerPipe.<String>of("pipe");
+        var source = pipe.getSource();
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var output = flow.registerEventSource("pipe", source);
+        var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
+        source.setOutput(output);
+        output.addTargetQueue(queue, "out");
+        StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
+        source.start();
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> pipe.sink().accept("first"));
+            var b = pool.submit(() -> pipe.sink().accept("second"));
+            a.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            b.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(queue.isEmpty());
+            source.doWork();
+            assertEquals(Set.of("first", "second"), Set.of(queue.poll(), queue.poll()));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void twoSharedSourcesCanOverflowTheSameQueueEvenInOneTurn() throws Exception {
+        var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
+        var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(32);
+        long dropped = 0;
+        for (String name : List.of("a", "b")) {
+            var source = new InMemoryEventSource<Integer>();
+            source.setName(name);
+            var publisher = flow.registerEventSource(name, source);
+            flow.bindSharedOwner(ACCESS, source);
+            StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
+            source.setOutput(publisher);
+            publisher.addTargetQueue(queue, "shared");
+            source.start();
+            for (int i = 0; i < 64; i++) source.offer(i);
+            source.doWork();
+            assertTrue(StagedInput.of(source).empty());
+            dropped += publisher.droppedCount();
+        }
+        assertEquals(32, queue.size());
+        assertEquals(96, dropped);
+    }
+
+
+
+    @Test
+    void aBackloggedFeedYieldsToItsReaderBeforeFillingTheSameQueueTwice() throws Exception {
+        var source = new InMemoryEventSource<Integer>();
+        var publisher = new EventToQueuePublisher<Integer>("shared");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(64);
+        publisher.addTargetQueue(queue, "same-thread-reader");
+        source.setOutput(publisher);
+        source.start();
+        source.startComplete();
+        for (int i = 0; i < 129; i++) source.offer(i);
+
+        StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
+        // One shared thread: no reader can drain the queue until the feed yields.
+        int received = 0;
+        com.telamin.mongoose.control.AgentThreads.enter(this);
+        try {
+            for (int n; (n = source.doWork()) != 0; ) {
+                Assertions.assertTrue(n > 0 && n <= queue.capacity(), "one turn must be bounded: " + n);
+                for (int i = 0; i < n; i++) Assertions.assertEquals(received++, queue.poll());
+            }
+        } finally {
+            com.telamin.mongoose.control.AgentThreads.exit();
+        }
+        Assertions.assertEquals(129, received);
+        Assertions.assertEquals(0, publisher.droppedCount());
+    }
+
+    @Test
+    void dedicatedStrictSourceYieldsForFenceThenPublishesTheRemainder() throws Exception {
+        class Strict extends InMemoryEventSource<Integer> implements com.telamin.mongoose.service.DrainingEventSource {
+            @Override public void stopAdmitting() {}
+        }
+        var source = new Strict();
+        var publisher = new EventToQueuePublisher<Integer>("strict");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(256);
+        publisher.addTargetQueue(queue, "reader");
+        source.setOutput(publisher);
+        source.start();
+        source.startComplete();
+        for (int i = 0; i < 129; i++) source.offer(i);
+        Assertions.assertEquals(64, source.doWork());
+        var staging = StagedInput.of(source);
+        staging.fenceForDrain(com.telamin.mongoose.dutycycle.TestOwner.ACCESS, System.nanoTime());
+        Assertions.assertFalse(staging.tryOffer(130));
+        Assertions.assertEquals(64, source.doWork());
+        Assertions.assertEquals(1, source.doWork());
+        Assertions.assertTrue(staging.empty());
+        Assertions.assertEquals(0, staging.discarded());
+        Assertions.assertEquals(129, queue.size());
+    }
+
+    @Test
+    void manuallyPumpedOnAnOrdinaryProcessorStillDrainsToEmpty() throws Exception {
+        var source = new InMemoryEventSource<Integer>();
+        var publisher = new EventToQueuePublisher<Integer>("ordinary");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(256);
+        publisher.addTargetQueue(queue, "ordinary-reader");
+        source.setOutput(publisher);
+        source.start();
+        source.startComplete();
+        for (int i = 0; i < 129; i++) source.offer(i);
+        com.telamin.mongoose.control.AgentThreads.enter(this);
+        try {
+            Assertions.assertEquals(129, source.doWork());
+            Assertions.assertEquals(129, queue.size());
+        } finally {
+            com.telamin.mongoose.control.AgentThreads.exit();
+        }
+    }
 
     @Test
     void testOffer_cacheThenPublish_andEventLog() throws Exception {

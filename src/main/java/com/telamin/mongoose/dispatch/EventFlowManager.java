@@ -191,6 +191,21 @@ public class EventFlowManager {
      * threads hosting feeds have closed, so an agent-hosted source is not stopped under its own running duty cycle.
      */
     public void stop() {
+        stopBeforeDrain();
+        finishDrainingSources();
+    }
+
+    private final java.util.Set<String> stopWarnings = ConcurrentHashMap.newKeySet();
+
+    public void collectStopWarnings(java.util.Collection<String> out) { out.addAll(stopWarnings); }
+
+    private volatile boolean deferredStops;
+    private final AtomicBoolean finishingDrains = new AtomicBoolean();
+
+    public boolean hasDeferredStops() { return deferredStops; }
+
+    /** Stop ordinary sources; an answering source still owns live resources until its agent closes. */
+    public void stopBeforeDrain() {
         // first, and on every call: a publish waiting for room in a BLOCK_WITH_DEADLINE queue is refused rather than
         // left parked, so a source's stop that joins its publishing thread returns (#79)
         cancelBlockedPublishes();
@@ -198,17 +213,45 @@ public class EventFlowManager {
             return;
         }
         forEachLifeCycleEventSource(source -> {
-            try {
-                source.stop();
-            } catch (Throwable t) {
-                LOG.log(Level.WARNING, "event source " + source + " failed to stop", t);
+            if (source instanceof com.telamin.mongoose.service.DrainingEventSource) {
+                deferredStops = true;
+                return;
             }
-            try {
-                source.tearDown();
-            } catch (Throwable t) {
-                LOG.log(Level.WARNING, "event source " + source + " failed to tear down", t);
+            stopSource(source);
+        });
+    }
+
+    /** Only after all owners have joined. One final acknowledgement, after the lifecycle callbacks. */
+    public void finishDrainingSources() {
+        if (!deferredStops || !finishingDrains.compareAndSet(false, true)) return;
+        forEachLifeCycleEventSource(source -> {
+            if (source instanceof com.telamin.mongoose.service.DrainingEventSource) stopSource(source);
+        });
+        eventSourceToQueueMap.forEach((key, p) -> {
+            if (p.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource) {
+                try {
+                    p.queuePublisher().pollAcknowledgementsAfterStop();
+                } catch (Throwable t) {
+                    LOG.log(Level.WARNING, "feed " + key.sourceName() + ": final commit after stop failed", t);
+                }
             }
         });
+        deferredStops = false;
+    }
+
+    private void stopSource(LifeCycleEventSource source) {
+        try {
+            source.stop();
+        } catch (Throwable t) {
+            stopWarnings.add("event source stop failed");
+            LOG.log(Level.WARNING, "event source " + source + " failed to stop", t);
+        }
+        try {
+            source.tearDown();
+        } catch (Throwable t) {
+            stopWarnings.add("event source teardown failed");
+            LOG.log(Level.WARNING, "event source " + source + " failed to tear down", t);
+        }
     }
 
     /**
@@ -335,6 +378,7 @@ public class EventFlowManager {
      */
     public void commitProcessedAfterStop() {
         eventSourceToQueueMap.forEach((key, p) -> {
+            if (deferredStops && p.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource) return;
             try {
                 p.queuePublisher().pollAcknowledgementsAfterStop();
             } catch (Throwable t) {
@@ -553,6 +597,9 @@ public class EventFlowManager {
                         eventSource));
 
         EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) eventSourceQueuePublisher.queuePublisher();
+        if (eventSourceQueuePublisher.eventSource() != eventSource && managed(eventSourceQueuePublisher)) {
+            throw new IllegalStateException("cannot replace co-hosted feed " + sourceName);
+        }
         FeedOverloadSettings overload = overloadByFeed.get(sourceName);
         if (overload != null) {
             queuePublisher.setOverload(overload);
@@ -565,6 +612,42 @@ public class EventFlowManager {
         }
         eventSource.setEventToQueuePublisher(queuePublisher);
         return queuePublisher;
+    }
+
+    /** An empty input buffer alone is insufficient while cached PAUSE items are pending. */
+    public boolean flushPending(java.util.List<com.telamin.fluxtion.runtime.service.Service<?>> services) {
+        for (var service : services) {
+            // An unrelated replayable source can legitimately have no reader. Do not
+            // demand a consumer or advance its unacknowledged position during removal.
+            if (!(service.instance() instanceof com.telamin.mongoose.service.DrainingEventSource)
+                    && !(service.instance() instanceof com.telamin.mongoose.connector.memory.InMemoryEventSource<?>)) continue;
+            var entry = eventSourceToQueueMap.get(new EventSourceKey<>(service.serviceName()));
+            if (entry != null && entry.eventSource() == service.instance() && !entry.queuePublisher().flushPaused()) return false;
+        }
+        return true;
+    }
+
+    private static boolean managed(EventSource_QueuePublisher<?> entry) {
+        return entry.queuePublisher().hasSharedOwner()
+                || entry.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource;
+    }
+
+    /** A retained publisher owns both its name and the physical feed until shutdown. */
+    public boolean conflictsWithManagedFeed(String name, Object instance, boolean joiningManaged) {
+        var named = eventSourceToQueueMap.get(new EventSourceKey<>(name));
+        if (named != null && (joiningManaged || managed(named))) return true;
+        for (var entry : eventSourceToQueueMap.values()) {
+            if (entry.eventSource() == instance && (joiningManaged || managed(entry))) return true;
+        }
+        return false;
+    }
+
+    /** Called on the actual host during activation, after service injection. */
+    public void bindSharedOwner(com.telamin.mongoose.dutycycle.ManagedAccess access, Object source) {
+        Objects.requireNonNull(access);
+        eventSourceToQueueMap.forEach((key, entry) -> {
+            if (entry.eventSource() == source) entry.queuePublisher().sharedOwner(Thread.currentThread());
+        });
     }
 
     public void registerEventMapperFactory(Supplier<EventToInvokeStrategy> eventMapper, CallBackType type) {

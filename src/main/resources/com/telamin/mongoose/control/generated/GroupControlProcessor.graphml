@@ -23,10 +23,10 @@
     <key id="fluxtion.relationshipCount" for="edge" attr.name="fluxtion.relationshipCount" attr.type="int"/>
     <graph edgedefault="directed">
         <data key="fluxtion.metaVersion">1.0</data>
-        <data key="fluxtion.sourceFingerprint">b954fa5595eb09cdce40daf8f7572c566b4e95b28ca88bfd41753f06f2de5343</data>
+        <data key="fluxtion.sourceFingerprint">9814b79885d6d00ddcf3487b93592832e74656b06bfdbed1c093e9a6d9ba1b8a</data>
         <data key="fluxtion.toolchainVersion">1.0.80</data>
-        <data key="fluxtion.nodeCount">26</data>
-        <data key="fluxtion.authoredNodeCount">7</data>
+        <data key="fluxtion.nodeCount">29</data>
+        <data key="fluxtion.authoredNodeCount">8</data>
         <node id="AddIntent">
             <data key="vertex_label">
                 <jGraph:ShapeNode>
@@ -103,6 +103,28 @@
             </data>
             <data key="fluxtion.kind">EVENT</data>
             <data key="fluxtion.class">com.telamin.mongoose.control.event.CloseIntent</data>
+        </node>
+        <node id="CoHostFailedIntent">
+            <data key="vertex_label">
+                <jGraph:ShapeNode>
+                    <jGraph:Geometry height="70" width="160" x="20" y="20"/>
+                    <jGraph:label text="&lt;&lt;Event&gt;&gt;&#10;CoHostFailedIntent&#10;class:com.telamin.mongoose.control.event.CoHostFailedIntent&#10;"/>
+                    <jGraph:Style properties="EVENT"/>
+                </jGraph:ShapeNode>
+            </data>
+            <data key="fluxtion.kind">EVENT</data>
+            <data key="fluxtion.class">com.telamin.mongoose.control.event.CoHostFailedIntent</data>
+        </node>
+        <node id="CoHostIntent">
+            <data key="vertex_label">
+                <jGraph:ShapeNode>
+                    <jGraph:Geometry height="70" width="160" x="20" y="20"/>
+                    <jGraph:label text="&lt;&lt;Event&gt;&gt;&#10;CoHostIntent&#10;class:com.telamin.mongoose.control.event.CoHostIntent&#10;"/>
+                    <jGraph:Style properties="EVENT"/>
+                </jGraph:ShapeNode>
+            </data>
+            <data key="fluxtion.kind">EVENT</data>
+            <data key="fluxtion.class">com.telamin.mongoose.control.event.CoHostIntent</data>
         </node>
         <node id="EffectResult">
             <data key="vertex_label">
@@ -205,6 +227,22 @@
             <data key="fluxtion.auditCapableVia">none</data>
             <data key="fluxtion.callbackKinds">INITIALISE,ON_EVENT</data>
             <data key="fluxtion.topologicalRank">1</data>
+        </node>
+        <node id="coHostRules">
+            <data key="vertex_label">
+                <jGraph:ShapeNode>
+                    <jGraph:Geometry height="70" width="160" x="20" y="20"/>
+                    <jGraph:label text="&lt;&lt;EventHandle&gt;&gt;&#10;id:coHostRules&#10;class:com.telamin.mongoose.control.node.CoHostRules"/>
+                    <jGraph:Style properties="EVENTHANDLER"/>
+                </jGraph:ShapeNode>
+            </data>
+            <data key="fluxtion.kind">EVENT_HANDLER</data>
+            <data key="fluxtion.class">com.telamin.mongoose.control.node.CoHostRules</data>
+            <data key="fluxtion.framework">false</data>
+            <data key="fluxtion.auditCapable">true</data>
+            <data key="fluxtion.auditCapableVia">baseClass</data>
+            <data key="fluxtion.callbackKinds">ON_EVENT</data>
+            <data key="fluxtion.topologicalRank">12</data>
         </node>
         <node id="context">
             <data key="vertex_label">
@@ -345,7 +383,7 @@
             <data key="fluxtion.auditCapable">true</data>
             <data key="fluxtion.auditCapableVia">baseClass</data>
             <data key="fluxtion.callbackKinds">EXPORT_SERVICE</data>
-            <data key="fluxtion.topologicalRank">12</data>
+            <data key="fluxtion.topologicalRank">13</data>
         </node>
         <node id="serviceRules">
             <data key="vertex_label">
@@ -361,7 +399,7 @@
             <data key="fluxtion.auditCapable">true</data>
             <data key="fluxtion.auditCapableVia">baseClass</data>
             <data key="fluxtion.callbackKinds">ON_EVENT</data>
-            <data key="fluxtion.topologicalRank">13</data>
+            <data key="fluxtion.topologicalRank">14</data>
         </node>
         <node id="subscriptionManager">
             <data key="vertex_label">
@@ -475,7 +513,7 @@
             <data key="fluxtion.handlerMethod">setClockStrategy</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="13" source="CloseIntent" target="controlInputs">
+        <edge id="13" source="CloseIntent" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -483,7 +521,7 @@
             <data key="fluxtion.handlerMethod">onClose</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="14" source="CloseIntent" target="lifecycleRules">
+        <edge id="14" source="CloseIntent" target="controlInputs">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -491,7 +529,47 @@
             <data key="fluxtion.handlerMethod">onClose</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="15" source="EffectResult" target="captureRules">
+        <edge id="15" source="CloseIntent" target="lifecycleRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onClose</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="16" source="CoHostFailedIntent" target="coHostRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onCoHostFailed</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="17" source="CoHostFailedIntent" target="controlInputs">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onCoHostFailed</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="18" source="CoHostIntent" target="coHostRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onCoHost</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="19" source="CoHostIntent" target="controlInputs">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onCoHost</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="20" source="EffectResult" target="captureRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -499,7 +577,7 @@
             <data key="fluxtion.handlerMethod">onResult</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="16" source="EffectResult" target="effectOutcomes">
+        <edge id="21" source="EffectResult" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -507,7 +585,7 @@
             <data key="fluxtion.handlerMethod">onResult</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="17" source="EffectResult" target="lifecycleRules">
+        <edge id="22" source="EffectResult" target="effectOutcomes">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -515,7 +593,7 @@
             <data key="fluxtion.handlerMethod">onResult</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="18" source="EffectResult" target="serviceRules">
+        <edge id="23" source="EffectResult" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -523,7 +601,15 @@
             <data key="fluxtion.handlerMethod">onResult</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="19" source="EventLogControlEvent" target="eventLogger">
+        <edge id="24" source="EffectResult" target="serviceRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onResult</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="25" source="EventLogControlEvent" target="eventLogger">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -531,7 +617,7 @@
             <data key="fluxtion.handlerMethod">calculationLogConfig</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="20" source="RunIntent" target="controlInputs">
+        <edge id="26" source="RunIntent" target="controlInputs">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -539,7 +625,7 @@
             <data key="fluxtion.handlerMethod">onRun</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="21" source="RunIntent" target="serviceRules">
+        <edge id="27" source="RunIntent" target="serviceRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -547,20 +633,12 @@
             <data key="fluxtion.handlerMethod">onRun</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="22" source="ServiceListener" target="serviceRegistry">
+        <edge id="28" source="ServiceListener" target="serviceRegistry">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
         </edge>
-        <edge id="23" source="StopIntent" target="controlInputs">
-            <data key="edge_label">
-                <jGraph:ShapeEdge/>
-            </data>
-            <data key="fluxtion.propagates">true</data>
-            <data key="fluxtion.handlerMethod">onStop</data>
-            <data key="fluxtion.filterType">matched</data>
-        </edge>
-        <edge id="24" source="StopIntent" target="lifecycleRules">
+        <edge id="29" source="StopIntent" target="controlInputs">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -568,7 +646,15 @@
             <data key="fluxtion.handlerMethod">onStop</data>
             <data key="fluxtion.filterType">matched</data>
         </edge>
-        <edge id="25" source="callbackDispatcher" target="context">
+        <edge id="30" source="StopIntent" target="lifecycleRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.handlerMethod">onStop</data>
+            <data key="fluxtion.filterType">matched</data>
+        </edge>
+        <edge id="31" source="callbackDispatcher" target="context">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -576,7 +662,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">dirtyStateMonitor</data>
         </edge>
-        <edge id="26" source="callbackDispatcher" target="context">
+        <edge id="32" source="callbackDispatcher" target="context">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -584,7 +670,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">eventDispatcher</data>
         </edge>
-        <edge id="27" source="captureRules" target="lifecycleRules">
+        <edge id="33" source="captureRules" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -592,7 +678,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">capture</data>
         </edge>
-        <edge id="28" source="clock" target="context">
+        <edge id="34" source="clock" target="context">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -600,7 +686,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">clock</data>
         </edge>
-        <edge id="29" source="clock" target="eventLogger">
+        <edge id="35" source="clock" target="eventLogger">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -608,7 +694,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">clock</data>
         </edge>
-        <edge id="30" source="context" target="effectQueue">
+        <edge id="36" source="context" target="effectQueue">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -616,7 +702,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">dataFlowContext</data>
         </edge>
-        <edge id="31" source="context" target="serviceRegistry">
+        <edge id="37" source="context" target="serviceRegistry">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -624,7 +710,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">dataFlowContext</data>
         </edge>
-        <edge id="32" source="controlInputs" target="captureRules">
+        <edge id="38" source="controlInputs" target="captureRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -632,7 +718,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">inputs</data>
         </edge>
-        <edge id="33" source="controlInputs" target="effectOutcomes">
+        <edge id="39" source="controlInputs" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -640,7 +726,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">inputs</data>
         </edge>
-        <edge id="34" source="controlInputs" target="lifecycleRules">
+        <edge id="40" source="controlInputs" target="effectOutcomes">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -648,7 +734,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">inputs</data>
         </edge>
-        <edge id="35" source="controlInputs" target="serviceRules">
+        <edge id="41" source="controlInputs" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -656,7 +742,15 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">inputs</data>
         </edge>
-        <edge id="36" source="controlState" target="captureRules">
+        <edge id="42" source="controlInputs" target="serviceRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.refKind">TRIGGER</data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.referenceField">inputs</data>
+        </edge>
+        <edge id="43" source="controlState" target="captureRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -664,7 +758,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">state</data>
         </edge>
-        <edge id="37" source="controlState" target="controlInputs">
+        <edge id="44" source="controlState" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -672,7 +766,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">state</data>
         </edge>
-        <edge id="38" source="controlState" target="effectOutcomes">
+        <edge id="45" source="controlState" target="controlInputs">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -680,7 +774,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">state</data>
         </edge>
-        <edge id="39" source="controlState" target="lifecycleRules">
+        <edge id="46" source="controlState" target="effectOutcomes">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -688,7 +782,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">state</data>
         </edge>
-        <edge id="40" source="controlState" target="serviceRules">
+        <edge id="47" source="controlState" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -696,7 +790,15 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">state</data>
         </edge>
-        <edge id="41" source="effectOutcomes" target="captureRules">
+        <edge id="48" source="controlState" target="serviceRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.refKind">DATA</data>
+            <data key="fluxtion.propagates">false</data>
+            <data key="fluxtion.referenceField">state</data>
+        </edge>
+        <edge id="49" source="effectOutcomes" target="captureRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -704,7 +806,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">outcomes</data>
         </edge>
-        <edge id="42" source="effectOutcomes" target="lifecycleRules">
+        <edge id="50" source="effectOutcomes" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -712,7 +814,7 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">outcomes</data>
         </edge>
-        <edge id="43" source="effectOutcomes" target="serviceRules">
+        <edge id="51" source="effectOutcomes" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -720,7 +822,15 @@
             <data key="fluxtion.propagates">true</data>
             <data key="fluxtion.referenceField">outcomes</data>
         </edge>
-        <edge id="44" source="effectQueue" target="captureRules">
+        <edge id="52" source="effectOutcomes" target="serviceRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.refKind">TRIGGER</data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.referenceField">outcomes</data>
+        </edge>
+        <edge id="53" source="effectQueue" target="captureRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -728,7 +838,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">effects</data>
         </edge>
-        <edge id="45" source="effectQueue" target="lifecycleRules">
+        <edge id="54" source="effectQueue" target="coHostRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -736,7 +846,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">effects</data>
         </edge>
-        <edge id="46" source="effectQueue" target="serviceRules">
+        <edge id="55" source="effectQueue" target="lifecycleRules">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -744,7 +854,23 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">effects</data>
         </edge>
-        <edge id="47" source="nodeNameLookup" target="context">
+        <edge id="56" source="effectQueue" target="serviceRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.refKind">DATA</data>
+            <data key="fluxtion.propagates">false</data>
+            <data key="fluxtion.referenceField">effects</data>
+        </edge>
+        <edge id="57" source="lifecycleRules" target="coHostRules">
+            <data key="edge_label">
+                <jGraph:ShapeEdge/>
+            </data>
+            <data key="fluxtion.refKind">TRIGGER</data>
+            <data key="fluxtion.propagates">true</data>
+            <data key="fluxtion.referenceField">lifecycle</data>
+        </edge>
+        <edge id="58" source="nodeNameLookup" target="context">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>
@@ -752,7 +878,7 @@
             <data key="fluxtion.propagates">false</data>
             <data key="fluxtion.referenceField">nodeNameLookup</data>
         </edge>
-        <edge id="48" source="subscriptionManager" target="context">
+        <edge id="59" source="subscriptionManager" target="context">
             <data key="edge_label">
                 <jGraph:ShapeEdge/>
             </data>

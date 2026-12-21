@@ -102,6 +102,32 @@ that names the group and the processor. Before this, boot went ahead and the dup
 
 ## Shutdown
 
+To check for losses, call `server.shutdownReport()` and inspect both `result()` and
+`warnings()`. A pending source removal needs a retry after the owner returns.
+A plain co-hosted in-memory feed fences offers and attempts to publish until the
+midpoint of the remaining removal budget (at most 2.5 seconds). It stops early if
+empty. Normal per-queue drop policies apply throughout. Input still staged at the
+cutoff is discarded before mapping, recording or queue admission. Stop writers and wait for
+publication **before** shutdown if this loss is unacceptable. Use a draining
+source for strict input drain. Already published events keep their usual queue
+policy and drain deadline.
+
+Read `StagedInput.of(source).discarded()` and the per-feed shutdown warning separately from subscriber
+drops. Failed or cancelled activation can also produce this warning: no agent
+ever became available to drain that staging. A strict feed can also lose staged
+input if its owner terminates abnormally.
+After successful removal, accepted inputs equal completed publish attempts
+plus staged discards. Attempts include filtered or dropped items, not just deliveries.
+An unconfirmed release is counted separately and is not retried: it may already
+have returned the object. Check `StagedInput.of(source).releaseFailures()` and investigate the cause.
+Cleanup still costs time for each input, especially with user reset hooks. Bound
+admission upstream and retry an incomplete `shutdown()` after the owner makes
+progress; `awaitStopped()` does not resume it.
+
+A warning about an unconfirmed flush or a drain deadline means that completion
+alone cannot tell you which replies arrived. Reconcile with the client or journal
+before retrying business operations.
+
 `MongooseServer.shutdown()` runs an ordered, **bounded** shutdown and returns a `StopResult` saying what it achieved.
 `stop()` delegates to it and discards the result; inspect `lastStopResult()` or call `shutdown()` when you need it. The full contract is in
 [Control-plane contracts: Shutdown](control-plane-contracts.md#shutdown). In operational terms:

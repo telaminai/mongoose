@@ -4,6 +4,15 @@ This guide is for teams that run a market maker, or any trading application, on 
 and configure what each feed does when a subscriber falls behind. The design and its guarantees are in
 [Overload and loss policy (design)](../design/overload-policy.md); this page is the practical how-to.
 
+**Opt-in co-hosting:** when a co-hosted source pushes on its owner's thread,
+a full target gets no spin grace, including a target on another thread. This includes
+a push downgraded from blocking. Drops are counted. Registering a source from an
+ordinary processor does not opt it in. Two shared in-memory sources can each
+publish 64 items before a reader runs: a 32-slot queue can lose 96 of those 128.
+For loss-sensitive input use positioned `tryPublish` with PAUSE, stop reading on
+refusal and retry without advancing the input position. See the
+[threading model](../architecture/threading-model.md#optional-co-hosting).
+
 ## 1. The choice per feed
 
 Every feed and pipe has an overload policy. You make the choice once per feed, and optionally override it for

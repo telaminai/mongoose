@@ -24,7 +24,7 @@ import java.util.function.LongFunction;
  */
 public final class ControlRequest {
 
-    public enum Kind { ADD, STOP, BROADCAST, RUN, CLOSE, CAPTURE }
+    public enum Kind { ADD, STOP, BROADCAST, RUN, CLOSE, CAPTURE, CO_HOST }
 
     static final int SENT = 0;
     static final int CLAIMED = 1;

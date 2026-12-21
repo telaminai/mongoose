@@ -50,6 +50,125 @@ its own thread or necessarily its own feed queue.
 Scheduler expiry actions run on the scheduler thread. To change processor state, publish into its group or use
 `ScheduledTriggerNode`; do not run the processor directly from the scheduler.
 
+### Optional co-hosting
+
+A service agent group can share a processor group's thread. For a service group named
+`ingress` and an existing processor group named `orders`, configure:
+
+```yaml
+agentThreads:
+  - agentName: ingress
+    coHostProcessorGroup: orders
+```
+
+Leave this unset for independent threads. Names must differ; use one placement per service
+group. The host supplies the idle strategy and core pinning. Do not specify separate ones on
+the guest. Boot checks the host exists. Runtime registration means admission, not readiness:
+check the service health gauge with monitoring enabled and the co-host group status.
+
+The server selects the worker placement before registering its first service.
+Direct users of `ComposingServiceAgent` must call `coHostedBy` before
+`registerServer` to share a processor. A second call with the same host is
+idempotent. Moving a registered group to another thread is unsupported.
+
+Each registration queues its own startup action. A dedicated group runs ordinary
+delegates through Agrona. Adding the first strict source installs a mixed duty cycle
+that keeps the existing Agrona delegates and runs strict sources on that same
+thread. Managed workers finish startup before publication for injection. They
+cannot depend on a later sibling during startup. A strict delegate's `onStart`
+can run before an ordinary sibling registered earlier.
+
+At boot, managed feeds bind their publishers before processors start. After
+`onStart`, Fluxtion's `SubscriptionManagerNode` receives a subscription-only
+binding. Keyed readers use the publisher directly. Custom subscription managers
+must arrange early subscriptions themselves if they need startup replay.
+The owner runs `startComplete` after the group startup signal and before the
+first feed turn, including when shutdown overtakes that turn. Only successful
+completion makes the feed available for general dependency injection. Failure
+revokes the subscription binding and closes the delegate without retrying the
+callback. The subscription binding forwards the underlying event log until
+revocation. If shutdown overtakes the startup signal, the owner completes
+pending callbacks when the processor groups are active. Before that point,
+the owner cancels pending feeds and accounts for discarded input. Recoverable
+completion failures are collected for one turn. A fatal error or explicit
+agent termination ends the turn immediately.
+
+Runtime additions still complete before publication. A failed managed feed that
+has bound a publisher reserves that name until restart. After boot, add a strict
+source only to a running dedicated group or a configured co-host.
+An immediate host mailbox refusal discards pre-staged items before returning
+the source for retry. Further offers are refused until the next managed
+registration, which starts with empty staging. Ordinary registration of a
+pending, managed or fenced in-memory source is refused. An ordinary owner
+retains its claim for the life of the instance. Use a fresh instance to change
+placement.
+
+If a strict owner exits before acknowledging the input drain, it attempts to
+fence admission when closing on its own thread. Shutdown reports unconfirmed
+replies even when the owner exited silently on interruption.
+
+Shutdown installs the removal sequence on the owner. The processor changes its guest
+callback only when the active set changes. Each new group waits for the local
+queue readers pending at its first turn to start or be cancelled. Existing groups
+keep running, and later subscriptions do not extend that wait. A failed initial
+reader start ends the waiting guest. This barrier covers local reader identities
+only. It does not guarantee a remote subscriber or a later replacement. A failed health
+gauge update after activation is logged and leaves the running worker registered.
+
+A shared thread still dispatches through the normal event queue. Keep turns finite; never
+wait synchronously for the processor, another co-host or a reply that needs this thread.
+Co-hosted and dedicated strict in-memory sources publish up to 64 staged items per turn. Use `offer` across threads;
+a handler pipe automatically queues a foreign publisher's value for its owner.
+Direct `publishNow` is owner-only when shared. A successful
+`StagedInput.of(source).tryOffer(item)` transfers
+one input reference, not a guarantee of delivery. It returns false after the fence or
+for null. On refusal the caller still owns the item. `offer` throws for a fenced
+non-null input. Never release a pooled reference again after a successful transfer.
+
+Use `HandlerPipe.sink()` for processor-to-processor writes during shutdown.
+Co-hosted pipes keep running until their owner closes. Shutdown checks staged
+pipe input before checking processor queues so that publication between the two
+checks is visible. At the admission fence a refused sink write returns normally,
+counts a refusal and releases one pooled reference. Direct `pipe.getSource().offer()`
+still throws after the fence. Stop outside producers before initiating shutdown.
+A dequeued event can still be executing when all queues look empty. Check
+`shutdownReport()` for co-hosted pipe writes accepted after the last drain
+check. These writes may have reached readers or missed them during teardown.
+Dedicated pipes have the same delivery limitation without a late-write warning.
+
+At shutdown a running **plain co-hosted** `InMemoryEventSource` rejects new input and
+uses the first half of the shared removal budget to publish staged items, up to 64
+per turn. An item already claimed may finish; the cutoff is checked before the
+next poll, including mid-turn. At the cutoff it discards the remainder. A retry does not extend this
+deadline. Cleanup releases one reference per pooled input using
+the same envelope rules as the queue reader. Items already sent to processor queues
+follow the normal drain. A source implementing `DrainingEventSource` instead fences
+its producers and continues processing staged input until `inputDrained()`; response
+flushing is a separate step. This strict contract starts with successful agent
+and group activation. An in-memory co-host whose group fails or is cancelled has no
+drain actor: fence and release its staged input, count it, and report the loss.
+This also applies to a strict in-memory source after abnormal owner termination.
+A retryable timeout with a live owner preserves strict input. The server cannot
+see inside an arbitrary source. If shutdown precedes startup, all registered
+strict in-memory feeds and co-hosted in-memory feeds reject further input
+before any pooled reset callback runs.
+
+Ordinary workers still use Agrona's dynamic composite and its error handler.
+They retain the existing lifecycle limitations. A delegate that never starts may
+never receive `onClose`. A sibling can retain an injected service whose delegate
+failed to start. An ordinary mixed group warns and continues after the five-second
+removal cap. Its stop can overlap a callback. A shared owner or a group with a
+strict feed requires confirmed removal. Retry after the owner returns.
+Keep blocking readers that depend on `stop()` in a separate ordinary group.
+Sharing a strict group with such a reader can prevent every retry from completing. Removing an
+ordinary feed explicitly can lead to another stop at shutdown. Do not rely on
+feed-name reuse to reset pending publications, cached data or acknowledgements.
+
+Co-hosted workers close with their processor group, **before** standalone workers.
+Do not call a co-host from a standalone worker during shutdown. A fatal owner failure
+may require cleanup from another thread; an owner-affine resource cannot assume that
+such cleanup can finish its network writes.
+
 ## 2) Lifecycle and when things start
 
 Lifecycle participants expose different callbacks; they do not all follow one identical sequence on one thread.

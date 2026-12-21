@@ -105,7 +105,15 @@ public final class ControlDriver {
      */
     private boolean controlWedged;
 
+    private final java.util.function.Predicate<ControlInput> unsafeReentry;
+
     public ControlDriver(String group, int capacity, EffectAdapter adapter, ControlAuditSink audit) {
+        this(group, capacity, adapter, audit, input -> false);
+    }
+
+    public ControlDriver(String group, int capacity, EffectAdapter adapter, ControlAuditSink audit,
+                         java.util.function.Predicate<ControlInput> unsafeReentry) {
+        this.unsafeReentry = unsafeReentry;
         this.group = group;
         this.audit = audit;
         this.mailbox = new ManyToOneConcurrentArrayQueue<>(capacity);
@@ -238,6 +246,7 @@ public final class ControlDriver {
             case RUN -> "agent hand-off";
             case CLOSE -> "close";
             case CAPTURE -> "audit capture";
+            case CO_HOST -> "co-host";
         };
     }
 
@@ -355,6 +364,12 @@ public final class ControlDriver {
         return mailbox.size();
     }
 
+    /** Configured hosts precede processor adds. Never reorder a later run-time attachment. */
+    public boolean nextIsCoHost() {
+        ControlRequest next = mailbox.peek();
+        return next != null && next.kind() == ControlRequest.Kind.CO_HOST;
+    }
+
     /**
      * Apply up to {@code max} requests and every pending completion, stopping early once {@code budgetNanos} has
      * passed (at least one request is always applied).
@@ -379,6 +394,25 @@ public final class ControlDriver {
         return work;
     }
 
+    /**
+     * Send a request from the group's own thread and apply it at once, between drains: a fact the agent observed itself
+     * (a co-hosted group ended) is decided in the same duty cycle. Answered NOT_RUNNING once the group has ended.
+     */
+    public ControlRequest applyNow(ControlRequest request) {
+        if (Thread.currentThread() != agentThread) {
+            throw new IllegalStateException("group " + group + ": applyNow is for the group's own thread");
+        }
+        if (request.requestId() < 0) request.assignId(requestIds.incrementAndGet());
+        request.markRepliesWith(this::marked);
+        outstanding.add(request);
+        if (ended()) {
+            refuseTerminal(request);
+            return request;
+        }
+        apply(request);
+        return request;
+    }
+
     /** Apply one request now: claim it, dispatch its intent, settle its effects. */
     public void apply(ControlRequest request) {
         if (!request.claim()) {
@@ -390,7 +424,12 @@ public final class ControlDriver {
             return;
         }
         claimed.put(request.requestId(), request);
-        dispatch(request.intent(), request);
+        var intent = request.intent();
+        if (unsafeReentry.test(intent)) {
+            complete(request, FailureKind.REFUSED_STATE, "cannot close a guest from its own callback");
+            return;
+        }
+        dispatch(intent, request);
     }
 
     private void dispatch(ControlInput input, ControlRequest request) {
@@ -536,6 +575,7 @@ public final class ControlDriver {
      * registry is swept.
      */
     public void close() {
+        if (unsafeReentry.test(new CloseIntent(-1))) throw new IllegalStateException("close inside guest callback");
         GroupState before = state.get();
         if (before == GroupState.CLOSED) return;
         // never overwrite DEAD (or CLOSED) set concurrently by the death path: kinds are derived from this state

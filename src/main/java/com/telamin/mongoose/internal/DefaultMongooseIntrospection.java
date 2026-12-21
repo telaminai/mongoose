@@ -34,14 +34,37 @@ public final class DefaultMongooseIntrospection implements MongooseIntrospection
     private final Map<String, ComposingEventProcessorAgentRunner> processorAgents;
     private final Map<String, ComposingWorkerServiceAgentRunner>  serviceAgents;
     private final EventFlowManager flowManager;
+    private final Map<String, com.telamin.mongoose.dutycycle.ComposingServiceAgent> coHosts;
 
     public DefaultMongooseIntrospection(
             Map<String, ComposingEventProcessorAgentRunner> processorAgents,
             Map<String, ComposingWorkerServiceAgentRunner>  serviceAgents,
             EventFlowManager flowManager) {
+        this(processorAgents, serviceAgents, flowManager, Map.of());
+    }
+
+    public DefaultMongooseIntrospection(
+            Map<String, ComposingEventProcessorAgentRunner> processorAgents,
+            Map<String, ComposingWorkerServiceAgentRunner> serviceAgents,
+            EventFlowManager flowManager,
+            Map<String, com.telamin.mongoose.dutycycle.ComposingServiceAgent> coHosts) {
+        this.coHosts = coHosts;
         this.processorAgents = processorAgents;
         this.serviceAgents   = serviceAgents;
         this.flowManager     = flowManager;
+    }
+
+    @Override
+    public Map<String, CoHostPlacement> coHostedGroups() {
+        Map<String, CoHostPlacement> out = new LinkedHashMap<>();
+        coHosts.forEach((name, group) -> {
+            String host = group.coHostedBy();
+            var owner = processorAgents.get(host);
+            var thread = owner == null ? null : owner.groupRunner().thread();
+            out.put(name, new CoHostPlacement(host, thread != null && thread.isAlive()
+                    && !owner.groupRunner().isClosed() && owner.group().runsCoHost(name)));
+        });
+        return Map.copyOf(out);
     }
 
     @Override
@@ -75,6 +98,12 @@ public final class DefaultMongooseIntrospection implements MongooseIntrospection
                     t != null && t.isDaemon(),
                     t != null ? t.getPriority() : 0,
                     processors));
+            for (String worker : runner.group().coHostedGroupNames()) {
+                out.putIfAbsent(worker, new AgentGroupSnapshot(worker, "worker",
+                        is != null ? is.getClass().getName() : null,
+                        t != null ? t.getName() : null, t != null ? t.getState().name() : null,
+                        t != null && t.isDaemon(), t != null ? t.getPriority() : 0, List.of()));
+            }
         });
         serviceAgents.forEach((group, runner) -> {
             // First-writer wins: a processor group of the same name takes

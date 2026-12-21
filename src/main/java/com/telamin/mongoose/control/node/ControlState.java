@@ -50,7 +50,10 @@ public class ControlState {
     }
 
     /** What a request is waiting for: the next step is decided when the outcome of its current effect arrives. */
-    public enum ChainKind { ADD, REFUSED_ADD, STOP, CANCEL, CLOSE, BROADCAST, RUN, AUDIT_START, AUDIT_STOP }
+    public enum ChainKind { ADD, REFUSED_ADD, STOP, CANCEL, CLOSE, BROADCAST, RUN, AUDIT_START, AUDIT_STOP, CO_HOST }
+
+    /** A co-hosted service agent group, as the control processor has decided it. */
+    public enum CoHostPhase { STARTING, RUNNING, DETACHED, FAILED, CLOSING, CLOSED }
 
     /** An open requested and not yet completed, kept until its completion arrives even if its registration has gone. */
     public static final class PendingOpen {
@@ -124,6 +127,8 @@ public class ControlState {
     private transient String causeOp;
     private transient long inputSeq = -1;
     private transient boolean closing;
+    /** Co-hosted service agent groups by name, in attach order; bounded by the configured groups. */
+    private transient Map<String, CoHostPhase> coHosts = new LinkedHashMap<>();
     private transient Map<String, Long> serviceVersions = new HashMap<>();
     private transient Map<String, PendingOpen> pendingOpens = new HashMap<>();
     private transient Map<Long, Resource> resources = new LinkedHashMap<>();
@@ -243,6 +248,23 @@ public class ControlState {
         if (last != null && version <= last) return false;
         serviceVersions.put(service, version);
         return true;
+    }
+
+    public CoHostPhase coHost(String name) {
+        return coHosts.get(name);
+    }
+
+    public void coHost(String name, CoHostPhase phase) {
+        coHosts.put(name, phase);
+    }
+
+    /** The co-hosted groups in {@code phase}, in attach order. */
+    public List<String> coHostsIn(CoHostPhase phase) {
+        List<String> names = new ArrayList<>();
+        coHosts.forEach((name, p) -> {
+            if (p == phase) names.add(name);
+        });
+        return names;
     }
 
     /** Set by the close rule: from then on adds are refused and nothing new is started. */

@@ -464,6 +464,8 @@ final class ChaosWorkload implements AutoCloseable {
                     ? com.telamin.mongoose.config.OverloadPolicyConfig.blockWithDeadline(Duration.ofMillis(50))
                     : com.telamin.mongoose.config.OverloadPolicyConfig.dropAfterSpin(Duration.ZERO));
             builder.addEventFeed(feedConfig);
+            if (StressSupport.COHOST) builder.addThread(StressSupport.host(
+                    FEED_PREFIX + "agent-" + f, groupName(f % settings.groups)));
         }
         builder.addEventSink(EventSinkConfig.<MessageSink<?>>builder().instance(sink).name("chaosSink").build());
         if (settings.replay != null) builder.replay(settings.replay);
@@ -477,6 +479,10 @@ final class ChaosWorkload implements AutoCloseable {
             config.setPerformanceMonitoring(perf);
         }
         server = MongooseServer.bootServer(config, rec -> { });
+        if (StressSupport.COHOST) {
+            for (int f = 0; f < settings.feeds; f++) StressSupport.checkHost(server,
+                    FEED_PREFIX + "agent-" + f, groupName(f % settings.groups));
+        }
         capture = (MongooseAuditCaptureService) server.registeredServices()
                 .get(MongooseAuditCaptureService.SERVICE_NAME).instance();
         for (ComposingEventProcessorAgent group : StressSupport.groups(server).values()) {

@@ -301,6 +301,34 @@ public class MongooseServerConfig {
         return preferredIdeIdleStrategy;
     }
 
+    /** Only opt-in placements are subject to the extra constraints. */
+    public void validateCoHosting() {
+        if (agentThreads == null) return;
+        for (var thread : agentThreads) {
+            String host = thread.getCoHostProcessorGroup();
+            if (host == null) continue;
+            String name = thread.getAgentName();
+            if (host.isBlank() || name == null || name.isBlank() || host.equals(name)
+                    || agentThreads.stream().filter(t -> name.equals(t.getAgentName())).count() != 1
+                    || coHostProcessorGroupFor(host) != null) {
+                throw new IllegalArgumentException("invalid or duplicate co-host placement: " + name + " -> " + host);
+            }
+        }
+    }
+
+    /**
+     * The processor group that hosts service agent group {@code agentName} on its own thread, or null when the group
+     * runs on a thread of its own (the default). See {@link ThreadConfig#getCoHostProcessorGroup()}.
+     */
+    public String coHostProcessorGroupFor(String agentName) {
+        if (agentThreads == null || agentName == null) return null;
+        return agentThreads.stream()
+                .filter(cfg -> agentName.equals(cfg.getAgentName()) && cfg.getCoHostProcessorGroup() != null
+                        && !cfg.getCoHostProcessorGroup().isBlank())
+                .map(ThreadConfig::getCoHostProcessorGroup)
+                .findFirst().orElse(null);
+    }
+
     /**
      * Resolve an {@link IdleStrategy} for a specific agent, using the supplied default if not configured.
      * <p>

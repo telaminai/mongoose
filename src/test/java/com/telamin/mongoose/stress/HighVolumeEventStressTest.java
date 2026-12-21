@@ -223,7 +223,15 @@ class HighVolumeEventStressTest {
             groups.add(members);
         }
         config.getEventHandlers().forEach(g -> g.setIdleStrategy(new BusySpinIdleStrategy()));
+        if (StressSupport.COHOST && agentHostedSources) {
+            var threads = new ArrayList<com.telamin.mongoose.config.ThreadConfig>();
+            for (int s = 0; s < SOURCES; s++) threads.add(StressSupport.host("hv-feed-agent-" + s, "hv-group-" + s % GROUPS));
+            config.setAgentThreads(threads);
+        }
         server = MongooseServer.bootServer(config, rec -> { });
+        if (StressSupport.COHOST && agentHostedSources) {
+            for (int s = 0; s < SOURCES; s++) StressSupport.checkHost(server, "hv-feed-agent-" + s, "hv-group-" + s % GROUPS);
+        }
         return new Rig(feeds, groups);
     }
 

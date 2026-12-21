@@ -15,6 +15,7 @@ import com.telamin.mongoose.control.event.ReplyOutcome;
 import com.telamin.mongoose.control.event.StopIntent;
 import com.telamin.mongoose.control.node.ControlState.Chain;
 import com.telamin.mongoose.control.node.ControlState.ChainKind;
+import com.telamin.mongoose.control.node.ControlState.CoHostPhase;
 import com.telamin.mongoose.control.node.ControlState.Lifecycle;
 import com.telamin.mongoose.control.node.ControlState.Reg;
 
@@ -136,12 +137,18 @@ public class LifecycleRules extends EventLogNode {
         long req = intent.requestId();
         state.closing();
         List<Reg> started = state.closeTargets();
-        if (started.isEmpty()) {
+        boolean coHosts = !state.coHostsIn(CoHostPhase.RUNNING).isEmpty();
+        if (started.isEmpty() && !coHosts) {
             ControlEffect reply = reply(req, -1, null, ReplyOutcome.APPLIED, "nothing running");
             decide("closeEmpty", -1, null, "Running", "Closed", reply);
             return true;
         }
         Chain chain = state.openChain(req, ChainKind.CLOSE);
+        if (started.isEmpty()) {
+            // no processor to release: CoHostRules closes the co-hosted groups and answers once they have all closed
+            decide("closeAwaitCoHosts", -1, null, "Running", "Closing");
+            return true;
+        }
         List<ControlEffect> requested = new java.util.ArrayList<>();
         List<String> pendingCleanup = new java.util.ArrayList<>();
         for (Reg reg : started) {

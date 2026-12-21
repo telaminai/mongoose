@@ -7,13 +7,13 @@ package com.telamin.mongoose.connector.memory;
 
 import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.mongoose.dispatch.EventToQueuePublisher;
+import com.telamin.mongoose.service.DrainingEventSource;
 import com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.java.Log;
 
 import java.util.List;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @SuppressWarnings("all")
 public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceService<T> {
 
-    private final ConcurrentLinkedQueue<T> pending = new ConcurrentLinkedQueue<>();
+    final StagedInput<T> staging = new StagedInput<>(this instanceof DrainingEventSource);
     private final AtomicBoolean startComplete = new AtomicBoolean(false);
 
     @Getter
@@ -48,14 +48,6 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      * to wait for the next publish.
      */
     private volatile boolean publishToQueue = false;
-    /**
-     * Items accepted ({@link #offer}, {@link #publishNow}) and items whose publish has returned: the feed is caught up
-     * when they are equal (docs/design/feed-caught-up.md). Accepted is counted before the item is queued and published
-     * after its publish, so the host can only see BEHIND too long, never CAUGHT_UP with an item still on its way. The
-     * host evaluates this when it asks; the source reports no transitions, so it delivers no in-band status.
-     */
-    private final java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.atomic.AtomicLong published = new java.util.concurrent.atomic.AtomicLong();
 
     public InMemoryEventSource() {
         super("inMemoryEventFeed");
@@ -73,12 +65,13 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
      */
     private void probeFeedStatus(EventToQueuePublisher<?> publisher) {
         if (publisher != null) {
-            publisher.feedStatusProbe(() -> startComplete.get() && published.get() == accepted.get(), false);
+            publisher.feedStatusProbe(() -> startComplete.get() && staging.caughtUp(), false);
         }
     }
 
     @Override
     public void start() {
+        staging.started();
         // configure caching behavior on publisher
         output.setCacheEventLog(cacheEventLog);
         output.setRetainEventLogAfterStart(retainEventLogAfterStart);
@@ -92,59 +85,48 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     @Override
     public void startComplete() {
-        startComplete.set(true);
         // Replay anything cached in the publisher and stop logging publishes; only then go live (see publishToQueue)
         output.startComplete();
         publishToQueue = true;
+        startComplete.set(true);
     }
 
-    /**
-     * Offer an event into this source. Thread-safe.
-     * Items are queued and dispatched on the agent thread via doWork to
-     * honor back-pressure and lifecycle semantics similar to file source.
-     */
+    /** A fenced shared source refuses non-null offers. Null remains a no-op. */
     public void offer(T item) {
-        if (item == null) {
-            return;
-        }
-        accepted.incrementAndGet();
-        pending.offer(item);
+        if (item != null && !staging.tryOffer(item)) throw new IllegalStateException("feed has stopped admitting input");
     }
 
-    /**
-     * Publish immediately bypassing internal queue. Respects caching state.
-     */
+    /** A processor's pipe write never throws at a shutdown fence: a refused write is counted and released. */
+    void publishFromPipe(T item) {
+        if (item == null) return;
+        if (staging.foreignOwner()) {
+            if (!staging.tryOffer(item)) staging.refuse(item);
+        } else if (staging.tryBeginImmediate()) {
+            publishItem(item);
+        } else {
+            staging.refuse(item);
+        }
+    }
+
+    /** Immediate publication is restricted to the owner when sharing a processor. */
     public void publishNow(T item) {
         if (item == null) return;
-        accepted.incrementAndGet();
+        staging.beginImmediate();
+        publishItem(item);
+    }
+
+    void publishItem(T item) {
         try {
-            if (publishToQueue) {
-                output.publish(item);
-            } else {
-                output.publishOrCache(item);
-            }
+            if (publishToQueue) output.publish(item);
+            else output.publishOrCache(item);
         } finally {
-            published.incrementAndGet();
+            staging.attempted();
         }
     }
 
     @Override
     public int doWork() throws Exception {
-        int count = 0;
-        T item;
-        while ((item = pending.poll()) != null) {
-            try {
-                if (publishToQueue) {
-                    output.publish(item);
-                } else {
-                    output.publishOrCache(item);
-                }
-            } finally {
-                published.incrementAndGet();
-            }
-            count++;
-        }
-        return count;
+        return staging.drain(this);
     }
 
     @Override

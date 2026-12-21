@@ -32,6 +32,18 @@ public class ThreadConfig {
      * Optional zero-based CPU core index to pin the agent thread to for improved performance
      */
     private Integer coreId;
+    /**
+     * Optional: run this service agent group on the named processor group's thread instead of its own (co-hosted).
+     * Its event sources then publish and are dispatched on one thread with no hand-off. The processor group must
+     * exist by the time the server starts; otherwise the start fails (never a silent fallback to a thread of its own).
+     * The service group shares the processor group's idle strategy and core pinning, which win over this entry's.
+     * Its push feeds do not spin on full queues when publishing on this owner, including queues on another thread.
+     * Drops are counted; use positioned PAUSE with retry for loss-sensitive feeds. Queue capacity is shared across
+     * publishers; the 64-item turn limit per co-hosted in-memory feed does not reserve space for it.
+     * Its workers may close before standalone service agents. Standalone agents must not depend on them during
+     * shutdown. A processor must never synchronously wait on a worker sharing its own thread.
+     */
+    private String coHostProcessorGroup;
 
     public static Builder builder() {
         return new Builder();
@@ -45,6 +57,7 @@ public class ThreadConfig {
         private String agentName;
         private IdleStrategy idleStrategy;
         private Integer coreId;
+        private String coHostProcessorGroup;
 
         private Builder() {
         }
@@ -67,11 +80,18 @@ public class ThreadConfig {
             return this;
         }
 
+        /** Run this service agent group on the named processor group's thread (see {@link ThreadConfig#coHostProcessorGroup}). */
+        public Builder coHostProcessorGroup(String processorGroup) {
+            this.coHostProcessorGroup = processorGroup;
+            return this;
+        }
+
         public ThreadConfig build() {
             ThreadConfig cfg = new ThreadConfig();
             cfg.setAgentName(agentName);
             if (idleStrategy != null) cfg.setIdleStrategy(idleStrategy);
             if (coreId != null) cfg.setCoreId(coreId);
+            cfg.setCoHostProcessorGroup(coHostProcessorGroup);
             return cfg;
         }
     }
