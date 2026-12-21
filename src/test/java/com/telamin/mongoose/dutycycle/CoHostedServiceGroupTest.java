@@ -1768,4 +1768,260 @@ class CoHostedServiceGroupTest {
         assertTrue(report.warnings().contains("source: replies not confirmed flushed"), report.toString());
         assertEquals(report, server.shutdownReport());
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void stopDuringStartupDrainsAcceptedInputOnceReadersAreActive(boolean shared) throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var completions = new java.util.concurrent.atomic.AtomicInteger();
+        var idle = new SleepingMillisIdleStrategy(1);
+        var config = MongooseServerConfig.builder().addProcessorGroup(EventProcessorGroupConfig.builder()
+                .agentName("pg").build());
+        if (shared) config.addThread(ThreadConfig.builder().agentName("source").coHostProcessorGroup("pg").build());
+        var server = new MongooseServer(config.build());
+        var blocker = new com.telamin.fluxtion.runtime.lifecycle.Lifecycle() {
+            public void init() {}
+            public void start() {}
+            public void startComplete() {
+                entered.countDown();
+                try { release.await(10, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            public void stop() { release.countDown(); }
+            public void tearDown() {}
+        };
+        server.registerService(new com.telamin.fluxtion.runtime.service.Service<>(blocker,
+                com.telamin.fluxtion.runtime.lifecycle.Lifecycle.class, "barrier"));
+        var owners = new CopyOnWriteArrayList<Thread>();
+        class Source extends RecordingSource {
+            public void start() { owners.add(Thread.currentThread()); super.start(); }
+            public void startComplete() {
+                completions.incrementAndGet();
+                owners.add(Thread.currentThread());
+                super.startComplete();
+            }
+        }
+        class Strict extends Source implements com.telamin.mongoose.service.DrainingEventSource {
+            public void stopAdmitting() {}
+        }
+        Source source = shared ? new Source() : new Strict();
+        source.setName("web");
+        server.registerWorkerService(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                .agent("source", idle).build().toServiceAgent());
+        var keyed = new Keyed();
+        server.registerWorkerService(new ServiceAgent<>("source", idle,
+                new com.telamin.fluxtion.runtime.service.Service<>(keyed, Keyed.class, "keyed"), keyed));
+        server.addEventProcessor("reader", "pg", idle, () -> {
+            var processor = new EventProcessorConfig(new Recorder()).getEventHandler();
+            processor.init();
+            return processor;
+        });
+        server.init();
+        var boot = java.util.concurrent.CompletableFuture.runAsync(server::start);
+        try {
+            assertTrue(entered.await(4, java.util.concurrent.TimeUnit.SECONDS));
+            int extra = Integer.getInteger("mongoose.qualification.startupItems", 0);
+            for (int i = 0; i < extra; i++) source.offer(new Object());
+            for (String item : List.of("one", "two", "three")) source.offer(item);
+            assertTrue(server.shutdown().complete());
+            assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> boot.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(keyed.drained, "strict keyed source must finish without NamedFeed registration");
+            assertEquals(3 + extra, StagedInput.of(source).published());
+            assertEquals(0, StagedInput.of(source).discarded());
+            assertEquals(1, completions.get());
+            assertEquals(1, Set.copyOf(owners).size());
+            assertEquals(List.of("one", "two", "three"), EVENTS);
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void failedCompletionsDoNotDeferHealthySiblingsToAnotherTurn() throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var group = new ComposingServiceAgent("shared", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("pg");
+        var callbacks = new java.util.ArrayList<String>();
+        try {
+            for (String name : List.of("first", "second", "healthy")) {
+                var source = new RecordingSource() {
+                    public void startComplete() {
+                        callbacks.add(name);
+                        if (!name.equals("healthy")) throw new IllegalArgumentException(name);
+                        super.startComplete();
+                    }
+                };
+                source.setName(name);
+                group.registerServer(EventFeedConfig.builder().instance(source).name(name)
+                        .agent("shared", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            }
+            group.onStart();
+            group.startComplete();
+            var first = assertThrows(IllegalArgumentException.class, group::doWork);
+            assertEquals("first", first.getMessage());
+            assertEquals(List.of("first", "second", "healthy"), callbacks);
+            assertEquals("second", first.getSuppressed()[0].getMessage());
+            assertEquals(Set.of("healthy"), Set.copyOf(group.hostedServiceNames()));
+            group.doWork();
+            assertEquals(3, callbacks.size());
+        } finally {
+            group.onClose();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void completedManagedFeedIsUpWhileServerStillStarting() throws Exception {
+        var cfg = MongooseServerConfig.builder().build();
+        var monitoring = new com.telamin.mongoose.config.PerformanceMonitoringConfig();
+        monitoring.setEnabled(true);
+        cfg.setPerformanceMonitoring(monitoring);
+        var server = new MongooseServer(cfg);
+        var group = new ComposingServiceAgent("shared", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        group.coHostedBy("pg");
+        var web = new RecordingSource();
+        web.setName("web");
+        group.registerServer(EventFeedConfig.builder().instance(web).name("web")
+                .agent("shared", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        var counters = (com.telamin.mongoose.service.counters.MongooseCountersService)
+                server.registeredServices().get(com.telamin.mongoose.service.counters.MongooseCountersService.SERVICE_NAME).instance();
+        var witness = new com.telamin.fluxtion.runtime.lifecycle.Lifecycle() {
+            public void init() {}
+            public void start() {}
+            public void startComplete() {
+                group.onStart();
+                group.startComplete();
+                try { group.doWork(); } catch (Exception e) { throw new IllegalStateException(e); }
+                assertFalse(server.isStarted());
+                assertEquals(1, counters.counter("service.web.up").get());
+            }
+            public void stop() {}
+            public void tearDown() {}
+        };
+        server.registerService(new com.telamin.fluxtion.runtime.service.Service<>(witness,
+                com.telamin.fluxtion.runtime.lifecycle.Lifecycle.class, "witness"));
+        try {
+            server.init();
+            server.start();
+        } finally {
+            group.onClose();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "mongoose.qualification", matches = "true")
+    void appendedBootRecordsSurviveRestart(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        Path file = Files.write(dir.resolve("tail.txt"), List.of("first"));
+        for (String line : List.of("second", "third")) {
+            EVENTS.clear();
+            var source = new com.telamin.mongoose.connector.file.FileEventSource() {
+                public void startComplete() {
+                    try { Files.write(file, List.of(line), java.nio.file.StandardOpenOption.APPEND); }
+                    catch (java.io.IOException failed) { throw new java.io.UncheckedIOException(failed); }
+                    super.startComplete();
+                }
+            };
+            source.setFilename(file.toString());
+            source.setReadStrategy(com.telamin.mongoose.config.ReadStrategy.EARLIEST);
+            source.setCacheEventLog(true);
+            var server = bootSource(source, true);
+            try { await(() -> EVENTS.contains(line), "appended line"); }
+            finally { assertTrue(server.shutdown().complete()); }
+            assertEquals(Files.readAllLines(file), EVENTS);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"recoverable", "error", "flush", "interrupt"})
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "mongoose.qualification", matches = "true")
+    void pooledBacklogDuringFailure(String mode) throws Exception {
+        var resets = new java.util.concurrent.atomic.AtomicInteger();
+        class Item extends com.telamin.mongoose.service.pool.impl.BasePoolAware {}
+        var pool = com.telamin.mongoose.service.pool.impl.Pools.SHARED.getOrCreate(Item.class, Item::new,
+                item -> resets.incrementAndGet(), 4096, 1);
+        var source = new AnsweringSource() {
+            public void startComplete() {
+                if (mode.equals("recoverable")) throw new IllegalArgumentException("expected failure");
+                if (mode.equals("error")) throw new AssertionError("expected failure");
+                super.startComplete();
+            }
+            public int doWork() throws Exception {
+                if (mode.equals("interrupt")) throw new InterruptedException();
+                if (mode.equals("flush")) {
+                    int work = super.doWork();
+                    unwritten.set(1);
+                    return work;
+                }
+                return super.doWork();
+            }
+        };
+        try {
+            for (int i = 0; i < 4096; i++) source.offer(pool.acquire());
+            var server = bootSource(source, !mode.equals("interrupt"));
+            try {
+                if (mode.equals("flush")) {
+                    await(() -> StagedInput.of(source).published() == 4096, "staging published");
+                } else await(() -> source.closed, "failed owner closed");
+            } finally { assertTrue(server.shutdown().complete()); }
+            if (mode.equals("flush") || mode.equals("interrupt")) {
+                assertTrue(server.lastShutdownReport().warnings().contains("source: replies not confirmed flushed"));
+            }
+            assertEquals(4096, resets.get());
+            assertEquals(4096, pool.availableCount());
+            assertEquals(4096, StagedInput.of(source).published() + StagedInput.of(source).discarded());
+            assertEquals(0, StagedInput.of(source).releaseFailures());
+        } finally { com.telamin.mongoose.service.pool.impl.Pools.SHARED.remove(Item.class); }
+    }
+
+    static class Keyed implements com.telamin.mongoose.service.LifeCycleEventSource<Object>,
+            com.telamin.mongoose.service.DrainingEventSource, org.agrona.concurrent.Agent {
+        boolean ready;
+        boolean fenced;
+        volatile boolean drained;
+        public String roleName() { return "keyed"; }
+        public void init() {}
+        public void start() {}
+        public void startComplete() { ready = true; }
+        public void stopAdmitting() { fenced = true; }
+        public boolean inputDrained() { return drained; }
+        public int doWork() { drained = ready && fenced; return 0; }
+        public void stop() {}
+        public void tearDown() {}
+    }
+
+    @Test
+    void stopInsideKeyedCompletionStillDrains() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var keyed = new Keyed() {
+            public void startComplete() {
+                entered.countDown();
+                try { release.await(10, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                super.startComplete();
+            }
+        };
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        server.registerWorkerService(new ServiceAgent<>("source", new SleepingMillisIdleStrategy(1),
+                new com.telamin.fluxtion.runtime.service.Service<>(keyed, Keyed.class, "keyed"), keyed));
+        server.init();
+        try {
+            server.start();
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            var stop = java.util.concurrent.CompletableFuture.supplyAsync(server::shutdown);
+            await(() -> !server.isStarted(), "shutdown admitted");
+            release.countDown();
+            assertTrue(stop.get(5, java.util.concurrent.TimeUnit.SECONDS).complete());
+            assertTrue(keyed.drained);
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
 }

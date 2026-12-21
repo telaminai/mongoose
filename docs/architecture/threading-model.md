@@ -86,14 +86,22 @@ The owner runs `startComplete` after the group startup signal and before the
 first feed turn, including when shutdown overtakes that turn. Only successful
 completion makes the feed available for general dependency injection. Failure
 revokes the subscription binding and closes the delegate without retrying the
-callback.
+callback. The subscription binding forwards the underlying event log until
+revocation. If shutdown overtakes the startup signal, the owner completes
+pending callbacks when the processor groups are active. Before that point,
+the owner cancels pending feeds and accounts for discarded input. Recoverable
+completion failures are collected for one turn. A fatal error or explicit
+agent termination ends the turn immediately.
+
 Runtime additions still complete before publication. A failed managed feed that
 has bound a publisher reserves that name until restart. After boot, add a strict
 source only to a running dedicated group or a configured co-host.
 An immediate host mailbox refusal discards pre-staged items before returning
 the source for retry. Further offers are refused until the next managed
 registration, which starts with empty staging. Ordinary registration of a
-pending, managed or fenced in-memory source is refused.
+pending, managed or fenced in-memory source is refused. An ordinary owner
+retains its claim for the life of the instance. Use a fresh instance to change
+placement.
 
 If a strict owner exits before acknowledging the input drain, it attempts to
 fence admission when closing on its own thread. Shutdown reports unconfirmed

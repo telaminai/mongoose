@@ -233,7 +233,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
 
     private volatile CoHostedServiceGroup managed;
     private volatile boolean stopping;
-    private volatile RuntimeException closeFailure;
+    private volatile Throwable closeFailure;
 
     public void closeDeadline(long deadline) {
         if (managed != null) managed.drain.closeDeadline(deadline);
@@ -294,11 +294,15 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     private volatile java.util.concurrent.CompletableFuture<Boolean> removal;
 
     public void requestSourceRemoval(long deadline) {
+        requestSourceRemoval(deadline, false);
+    }
+
+    public void requestSourceRemoval(long deadline, boolean processorsReady) {
         synchronized (hostedAgents) {
             if (removal == null && managed != null) managed.drain.request(deadline);
             if (removal == null || Boolean.FALSE.equals(removal.getNow(null))) {
                 removal = new java.util.concurrent.CompletableFuture<>();
-                turn = this::shutdownTurn;
+                turn = () -> shutdownTurn(processorsReady);
             }
         }
     }
@@ -316,8 +320,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request) {
-        if (managed != null) managed.completeBootSources();
+    private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request, boolean processorsReady) {
+        if (managed != null) managed.completeBootSources(startupComplete() || processorsReady);
         boolean first = !stopping;
         stopRegistrations();
         if (managed != null) {
@@ -346,9 +350,9 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return super.doWork();
     }
 
-    private int shutdownTurn() throws Exception {
+    private int shutdownTurn(boolean processorsReady) throws Exception {
         var request = removal;
-        if (!request.isDone()) quiesce(request);
+        if (!request.isDone()) quiesce(request, processorsReady);
         return progressDuringStop();
     }
 
@@ -454,7 +458,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             } catch (VirtualMachineError fatal) {
                 throw fatal;
             } catch (Throwable failure) {
-                closeFailure = new IllegalStateException("agent close failed: " + roleName(), failure);
+                closeFailure = managed == null ? failure :
+                        new IllegalStateException("agent close failed: " + roleName(), failure);
             } finally {
                 closed = true;
                 var waiting = removal;
@@ -463,7 +468,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             // a group that never started is closed on the closing thread, which may be another agent: keep its mark
             if (coHostedBy == null && Thread.currentThread() == agentThread) com.telamin.mongoose.control.AgentThreads.exit();
         }
-        if (closeFailure != null) throw closeFailure;
+        if (closeFailure != null) org.agrona.LangUtil.rethrowUnchecked(closeFailure);
     }
 
     /** A dead standalone owner can skip Agrona close entirely. Never re-run a live owner's callbacks. */

@@ -1257,9 +1257,9 @@ public class MongooseServer implements MongooseServerController {
 
     public void stageBootFeed(ManagedAccess access, Service<?> service) {
         Objects.requireNonNull(access);
-        if (service.instance() instanceof NamedFeed<?> feed) {
-            bootFeeds.put(service.serviceName(), new BootFeed(service.serviceName(), feed));
-        }
+        // Shutdown must recognize all deferred feeds, including keyed-only sources.
+        var named = service.instance() instanceof NamedFeed<?> feed ? feed : null;
+        bootFeeds.put(service.serviceName(), new BootFeed(service.serviceName(), named));
     }
 
     public void subscribeBootFeeds(ManagedAccess access, DataFlow processor) {
@@ -1273,7 +1273,7 @@ public class MongooseServer implements MongooseServerController {
             return;
         }
         if (subscriptions instanceof SubscriptionManagerNode manager) {
-            bootFeeds.forEach((name, feed) -> manager.registerEventFeedService(feed, name));
+            bootFeeds.values().forEach(feed -> feed.registerWith(manager));
         }
     }
 
@@ -1290,7 +1290,10 @@ public class MongooseServer implements MongooseServerController {
         String name = service.serviceName();
         publishService(service, true);
         bootFeeds.remove(name);
-        if (isStarted() && registeredServices.get(name) == service) flipServiceUp(name, 1);
+        // A deferred feed may publish after the boot gauge sweep but before STARTED.
+        var state = lifecycleState.get();
+        if ((state == LifecycleState.STARTING || state == LifecycleState.STARTED)
+                && registeredServices.get(name) == service) flipServiceUp(name, 1);
     }
 
     public void cancelManaged(ManagedAccess access, Service<?> service) {

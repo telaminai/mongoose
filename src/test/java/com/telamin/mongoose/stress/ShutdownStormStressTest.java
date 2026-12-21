@@ -215,6 +215,9 @@ class ShutdownStormStressTest {
     private Cycle cycle(int index, Random random) throws Exception {
         List<String> failures = new ArrayList<>();
         long timeout = 300 + random.nextInt(500);
+        if (Boolean.getBoolean("mongoose.stress.shutdown.longDeadlines") && index % 10 == 0) {
+            timeout += 5000;
+        }
         boolean hangStop = random.nextInt(3) == 0;
         boolean hangService = random.nextInt(3) == 0;
         CountDownLatch release = new CountDownLatch(1);

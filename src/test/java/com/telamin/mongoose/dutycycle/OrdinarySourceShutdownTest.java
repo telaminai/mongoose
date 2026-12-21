@@ -396,4 +396,61 @@ class OrdinarySourceShutdownTest {
         }
         assertEquals(1, broken.stops.get());
     }
+
+    @Test
+    void slowFeedOnlyCloseCannotConsumeMixedRemovalBudget() throws Exception {
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var ticking = new CountDownLatch(1);
+        var actions = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var slow = new Feed() {
+            public int doWork() throws Exception {
+                reading.countDown();
+                release.await();
+                return 0;
+            }
+            public void stop() { release.countDown(); }
+        };
+        var mixed = new Feed() {
+            public int doWork() { ticking.countDown(); return 0; }
+            public void onClose() { actions.add("closed"); }
+            public void stop() { actions.add("stopped"); }
+        };
+        slow.setName("slow");
+        mixed.setName("mixed-feed");
+        var idle = new SleepingMillisIdleStrategy(10);
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(10000)
+                .addService(ServiceConfig.builder().service(new Worker()).name("worker").agent("mixed", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(mixed).name("mixed-feed").agent("mixed", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(slow).name("slow").agent("alone", idle).build())
+                .build(), r -> {});
+        try {
+            assertTrue(reading.await(3, TimeUnit.SECONDS));
+            assertTrue(ticking.await(3, TimeUnit.SECONDS));
+            assertTrue(server.shutdown().complete());
+            assertEquals(java.util.List.of("closed", "stopped"), actions);
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void ordinaryClosePreservesAgronaFailureChain() throws Exception {
+        var server = new MongooseServer(MongooseServerConfig.builder().build());
+        var group = new ComposingServiceAgent("workers", new com.telamin.mongoose.dispatch.EventFlowManager(),
+                server, new com.telamin.mongoose.service.scheduler.DeadWheelScheduler());
+        var original = new IllegalArgumentException("close");
+        var worker = new Worker() {
+            public void onClose() { throw original; }
+        };
+        group.registerServer(ServiceConfig.builder().service(worker).name("worker")
+                .agent("workers", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+        try {
+            group.onStart();
+            group.doWork();
+            var failure = assertThrows(RuntimeException.class, group::onClose);
+            assertArrayEquals(new Throwable[]{original}, failure.getSuppressed());
+        } finally { server.shutdown(); }
+    }
 }

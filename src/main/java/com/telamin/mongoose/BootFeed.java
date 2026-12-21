@@ -3,6 +3,8 @@ package com.telamin.mongoose;
 
 import com.telamin.fluxtion.runtime.DataFlow;
 import com.telamin.fluxtion.runtime.input.NamedFeed;
+import com.telamin.fluxtion.runtime.input.SubscriptionManagerNode;
+import com.telamin.fluxtion.runtime.event.NamedFeedEvent;
 import com.telamin.fluxtion.runtime.node.EventSubscription;
 
 /**
@@ -19,7 +21,17 @@ final class BootFeed implements NamedFeed<Object> {
         this.target = target;
     }
 
+    // Keyed-only feeds also have a pending completion, but no named subscriptions.
+    void registerWith(SubscriptionManagerNode manager) {
+        if (target != null) manager.registerEventFeedService(this, name);
+    }
+
     void revoke() { target = null; }
+
+    @Override public NamedFeedEvent<?>[] eventLog() {
+        var feed = target;
+        return feed == null ? EMPTY_ARRAY : feed.eventLog();
+    }
 
     public String getFeedName() { return name; }
     public void registerSubscriber(DataFlow subscriber) {

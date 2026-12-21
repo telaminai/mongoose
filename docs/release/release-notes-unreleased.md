@@ -12,6 +12,12 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   input and completion-time events. General service injection waits for successful
   completion. Custom subscription managers need their own early binding. The local reader barrier covers readers pending
   at the first guest turn. Later subscriptions and remote readers are outside it.
+- If shutdown arrives during startup after the processor groups are active,
+  managed feeds finish their completion callbacks on the owner and drain under
+  the existing deadline. Earlier cancellation can discard staged input.
+- Recoverable completion failures withdraw the affected feeds. The owner
+  attempts remaining callbacks before reporting the first failure. Boot can
+  already have returned. An `Error` can end the entire group.
 - Managed workers complete before publication. A strict source may start before
   an ordinary sibling registered earlier. Avoid dependencies on later siblings.
 - Keep ordinary readers that require `stop()` to unblock away from strict groups.
@@ -32,10 +38,11 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   for inherited limitations and the ordinary removal timeout.
 - Ordinary mixed groups keep the five-second removal cap. A timeout logs a warning
   and shutdown proceeds, allowing a blocking reader to be released by `stop()`.
-  Groups containing a strict feed require confirmation and can need a retry.
+  Mixed removals precede waits for feed-only groups. Groups containing a
+  strict feed require confirmation and can need a retry.
 - Changes visible to ordinary applications include logging recoverable counter
   setup and health-gauge failures while continuing registration and retirement.
-  Agent close failures can surface wrapped in `IllegalStateException`.
+  Ordinary groups preserve Agrona’s original close exception and suppressed causes.
 - A configuration failure now triggers cleanup of the partially configured server.
   If cleanup cannot finish, `BootFailedException` exposes the server and stop result
   for retry. This also applies without co-hosting.

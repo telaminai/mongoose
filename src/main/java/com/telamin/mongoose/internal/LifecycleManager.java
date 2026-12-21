@@ -391,6 +391,10 @@ public final class LifecycleManager {
             // Fan out first; one monotonic bound for all owners. Each owner retains
             // its own acknowledgement, so retries never join an obsolete timed wait.
             var pendingRemoval = new java.util.TreeMap<String, GroupRunner>();
+            // Stop can overtake the non-agent startup callbacks after readers have subscribed.
+            boolean processorsReady = managed && !composingEventProcessorAgents.isEmpty()
+                    && composingEventProcessorAgents.values().stream().allMatch(group ->
+                    group.getGroup().status() == DynamicCompositeAgent.Status.ACTIVE && !group.getGroupRunner().isClosed());
             composingServiceAgents.forEach((name, group) -> {
                 if (!group.hostsEventSource() || progress.sourcesRemoved.contains(name)) return;
                 if (group.hostsOnlyEventSources()) {
@@ -398,12 +402,11 @@ public final class LifecycleManager {
                 } else {
                     if ((group.coHosted() || group.hasDrainingSource())
                             && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
-                        owner.requestSourceRemoval(publishUntil);
+                        owner.requestSourceRemoval(publishUntil, processorsReady);
                     }
                     pendingRemoval.put(name, group);
                 }
             });
-            feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
             pendingRemoval.forEach((name, group) -> {
                 try {
                     boolean removed = group.removeEventSources(remainingMillis(feedDeadline));
@@ -421,6 +424,8 @@ public final class LifecycleManager {
                     unfenced.add(name);
                 }
             });
+            // Preserve ordinary removal order. A slow feed-only join can consume the entire cap.
+            feedsRunning.addAll(closeAll("event source agent", "service:", feedOnly, feedDeadline));
             // A mixed group can have fenced its draining source but still be executing an
             // ordinary source. The flow manager stops all ordinary sources together.
             if (!unfenced.isEmpty()) {

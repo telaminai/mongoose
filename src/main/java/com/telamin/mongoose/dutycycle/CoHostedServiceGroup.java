@@ -67,24 +67,38 @@ final class CoHostedServiceGroup {
     }
 
     // Called only on the owner, including when shutdown overtakes the first turn.
-    void completeBootSources() {
+    void completeBootSources(boolean ready) {
+        RuntimeException first = null;
         while (!bootSources.isEmpty()) {
             var service = bootSources.removeFirst();
+            if (!ready) {
+                cancelBoot(service, new java.util.concurrent.CancellationException("stopped before processors started"));
+                continue;
+            }
             try {
-                if (!owner.startupComplete()) throw new IllegalStateException("stopped before source startup");
                 complete(service);
             } catch (RuntimeException | Error failure) {
-                owner.retireBootFeed(service);
-                active.removeIf(candidate -> candidate == service);
-                if (service.exportedService().instance() instanceof DrainingEventSource source) drain.failed(source);
-                owner.activationFailed(service, failure, true);
-                throw failure;
+                cancelBoot(service, failure);
+                // Fatal failures must still terminate the owner immediately.
+                if (failure instanceof Error || failure instanceof org.agrona.concurrent.AgentTerminationException) {
+                    throw failure;
+                }
+                if (first == null) first = (RuntimeException) failure;
+                else if (first != failure) first.addSuppressed(failure);
             }
         }
+        if (first != null) throw first;
+    }
+
+    private void cancelBoot(ServiceAgent<?> service, Throwable failure) {
+        owner.retireBootFeed(service);
+        active.removeIf(candidate -> candidate == service);
+        if (service.exportedService().instance() instanceof DrainingEventSource source) drain.failed(source);
+        owner.activationFailed(service, failure, true);
     }
 
     int doWork() throws Exception {
-        if (!bootSources.isEmpty()) completeBootSources();
+        if (!bootSources.isEmpty()) completeBootSources(owner.startupComplete());
         int work = 0;
         while (next < active.size()) work += active.get(next++).delegate().doWork();
         next = 0;
