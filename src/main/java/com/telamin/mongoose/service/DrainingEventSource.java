@@ -17,6 +17,8 @@ package com.telamin.mongoose.service;
  * During ordered shutdown the server calls the source's {@code stop()} and {@code tearDown()} after agent closure.
  * Once fenced, finish publishing previously admitted input on the owner thread. The processor queue drain
  * cannot begin until {@link #inputDrained()} is true. A source with no staged input needs no extra work.
+ * Input drain confirms publication attempts. A full target queue on a shared owner can still
+ * cause a counted drop so that the owner remains free to run its readers.
  * A failed admission fence leaves shutdown incomplete and may be retried.
  */
 public interface DrainingEventSource {

@@ -456,7 +456,7 @@ public final class LifecycleManager {
             long bound = Math.min(drainTimeoutMillis, remainingMillis(deadline));
             log.info("draining queued events, at most " + bound + "ms");
             try {
-                if (!flowManager.awaitQueuesDrained(bound)) {
+                if (!awaitDrained(flowManager, composingServiceAgents, bound)) {
                     progress.warnings.add("queue drain deadline: delivery unconfirmed");
                     log.warning("shutdown drain timed out after " + bound + "ms, dropping "
                             + flowManager.pendingQueuedEvents() + " queued events");
@@ -750,5 +750,28 @@ public final class LifecycleManager {
          * {@code timeoutMillis}. Returns false if the wait ran out.
          */
         default boolean removeEventSources(long timeoutMillis) throws InterruptedException { return true; }
+    }
+
+    // Queues, and pipe input staged on a co-host owner, both drained. Ordinary deployments only see the queues.
+    static boolean awaitDrained(EventFlowManager flowManager,
+            Map<String, ? extends GroupRunner> composingServiceAgents, long timeoutMillis) throws InterruptedException {
+        if (composingServiceAgents.values().stream().noneMatch(GroupRunner::coHosted)) {
+            return flowManager.awaitQueuesDrained(timeoutMillis);
+        }
+        long end = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeoutMillis));
+        // Pipes first: an item counts as published only after its queue write, so this order cannot miss it.
+        while (!pipeInputCaughtUp(composingServiceAgents) || flowManager.pendingQueuedEvents() > 0) {
+            if (System.nanoTime() - end >= 0) return false;
+            Thread.sleep(1);
+        }
+        return true;
+    }
+
+    private static boolean pipeInputCaughtUp(Map<String, ? extends GroupRunner> composingServiceAgents) {
+        for (var group : composingServiceAgents.values()) {
+            if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner
+                    && !owner.pipeInputCaughtUp()) return false;
+        }
+        return true;
     }
 }

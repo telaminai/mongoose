@@ -117,13 +117,20 @@ gauge update after activation is logged and leaves the running worker registered
 
 A shared thread still dispatches through the normal event queue. Keep turns finite; never
 wait synchronously for the processor, another co-host or a reply that needs this thread.
-An in-memory co-host publishes up to 64 items per turn. Use `offer` across threads;
+Co-hosted and dedicated strict in-memory sources publish up to 64 staged items per turn. Use `offer` across threads;
 a handler pipe automatically queues a foreign publisher's value for its owner.
 Direct `publishNow` is owner-only when shared. A successful
 `StagedInput.of(source).tryOffer(item)` transfers
 one input reference, not a guarantee of delivery. It returns false after the fence or
 for null. On refusal the caller still owns the item. `offer` throws for a fenced
 non-null input. Never release a pooled reference again after a successful transfer.
+
+Use `HandlerPipe.sink()` for processor-to-processor writes during shutdown.
+Co-hosted pipes keep running until their owner closes. Shutdown checks staged
+pipe input before checking processor queues so that publication between the two
+checks is visible. At the admission fence a refused sink write returns normally,
+counts a refusal and releases one pooled reference. Direct `pipe.getSource().offer()`
+still throws after the fence. Stop outside producers before initiating shutdown.
 
 At shutdown a running **plain co-hosted** `InMemoryEventSource` rejects new input and
 uses the first half of the shared removal budget to publish staged items, up to 64

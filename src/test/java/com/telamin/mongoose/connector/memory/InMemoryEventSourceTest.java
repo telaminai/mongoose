@@ -109,6 +109,30 @@ class InMemoryEventSourceTest {
     }
 
     @Test
+    void dedicatedStrictSourceYieldsForFenceThenPublishesTheRemainder() throws Exception {
+        class Strict extends InMemoryEventSource<Integer> implements com.telamin.mongoose.service.DrainingEventSource {
+            @Override public void stopAdmitting() {}
+        }
+        var source = new Strict();
+        var publisher = new EventToQueuePublisher<Integer>("strict");
+        var queue = new OneToOneConcurrentArrayQueue<Object>(256);
+        publisher.addTargetQueue(queue, "reader");
+        source.setOutput(publisher);
+        source.start();
+        source.startComplete();
+        for (int i = 0; i < 129; i++) source.offer(i);
+        Assertions.assertEquals(64, source.doWork());
+        var staging = StagedInput.of(source);
+        staging.fenceForDrain(com.telamin.mongoose.dutycycle.TestOwner.ACCESS, System.nanoTime());
+        Assertions.assertFalse(staging.tryOffer(130));
+        Assertions.assertEquals(64, source.doWork());
+        Assertions.assertEquals(1, source.doWork());
+        Assertions.assertTrue(staging.empty());
+        Assertions.assertEquals(0, staging.discarded());
+        Assertions.assertEquals(129, queue.size());
+    }
+
+    @Test
     void manuallyPumpedOnAnOrdinaryProcessorStillDrainsToEmpty() throws Exception {
         var source = new InMemoryEventSource<Integer>();
         var publisher = new EventToQueuePublisher<Integer>("ordinary");

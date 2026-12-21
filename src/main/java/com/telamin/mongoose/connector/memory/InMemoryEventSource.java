@@ -96,9 +96,16 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
         if (item != null && !staging.tryOffer(item)) throw new IllegalStateException("feed has stopped admitting input");
     }
 
+    /** A processor's pipe write never throws at a shutdown fence: a refused write is counted and released. */
     void publishFromPipe(T item) {
-        if (staging.foreignOwner()) offer(item);
-        else publishNow(item);
+        if (item == null) return;
+        if (staging.foreignOwner()) {
+            if (!staging.tryOffer(item)) staging.refuse(item);
+        } else if (staging.tryBeginImmediate()) {
+            publishItem(item);
+        } else {
+            staging.refuse(item);
+        }
     }
 
     /** Immediate publication is restricted to the owner when sharing a processor. */

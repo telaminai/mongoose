@@ -20,7 +20,10 @@ public final class StagedInput<T> {
     private final ConcurrentLinkedQueue<T> pending = new ConcurrentLinkedQueue<>();
     private final AtomicLong accepted = new AtomicLong();
     private final AtomicLong published = new AtomicLong();
+    private final AtomicLong refused = new AtomicLong();
     private final boolean strict;
+    // A handler pipe's producers are processors, which shutdown drains after source removal.
+    private volatile boolean pipe;
     // A pre-start offer must serialize with cancellation. Once placement is
     // known, ordinary sources only pay for one dispatch to the open policy.
     private static final Policy PENDING = new Policy();
@@ -28,8 +31,9 @@ public final class StagedInput<T> {
         @Override <E> boolean offer(StagedInput<E> input, E item) {
             return input.enqueue(item);
         }
-        @Override void beginImmediate(StagedInput<?> input) {
+        @Override boolean tryBeginImmediate(StagedInput<?> input) {
             input.accepted.incrementAndGet();
+            return true;
         }
     };
 
@@ -44,11 +48,12 @@ public final class StagedInput<T> {
             }
         }
 
-        void beginImmediate(StagedInput<?> input) {
+        boolean tryBeginImmediate(StagedInput<?> input) {
             synchronized (input.pending) {
                 if (input.foreignOwner()) throw new IllegalStateException("use offer from outside the co-host owner");
-                if (input.cutoff() >= 0) throw new IllegalStateException("feed has stopped admitting input");
+                if (input.cutoff() >= 0) return false;
                 input.accepted.incrementAndGet();
+                return true;
             }
         }
 
@@ -75,7 +80,7 @@ public final class StagedInput<T> {
 
         @Override <E> int drain(StagedInput<E> input, InMemoryEventSource<E> source) {
             if (discarding) return 0;
-            if (owner == null) return super.drain(input, source);
+            // Dedicated strict feeds also need to yield so their owner can fence admission.
             int count = 0;
             E item;
             while (count < MAX_PER_TURN && (!timed || System.nanoTime() - deadline < 0)
@@ -166,7 +171,28 @@ public final class StagedInput<T> {
         return pending.offer(item);
     }
 
-    void beginImmediate() { policy.beginImmediate(this); }
+    void beginImmediate() {
+        if (!policy.tryBeginImmediate(this)) throw new IllegalStateException("feed has stopped admitting input");
+    }
+    boolean tryBeginImmediate() { return policy.tryBeginImmediate(this); }
+    void markPipe() { pipe = true; }
+    public boolean pipe() { return pipe; }
+    public long refused() { return refused.get(); }
+
+    /** A write that was never accepted: count it and return the producer's reference, exactly once. */
+    void refuse(T item) {
+        refused.incrementAndGet();
+        try {
+            var tracker = QueuePayload.trackerOf(item);
+            if (tracker != null) tracker.releaseReference();
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failed) {
+            if (policy instanceof Gate g && g.releaseFailures.incrementAndGet() == 1) {
+                log.log(java.util.logging.Level.WARNING, "refused reference release failed", failed);
+            }
+        }
+    }
     int drain(InMemoryEventSource<T> source) { return policy.drain(this, source); }
     void attempted() { published.incrementAndGet(); }
     boolean caughtUp() { return published.get() == accepted.get(); }

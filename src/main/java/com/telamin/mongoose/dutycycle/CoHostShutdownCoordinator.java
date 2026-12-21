@@ -22,8 +22,10 @@ import java.util.logging.Level;
 final class CoHostShutdownCoordinator {
     private record Input(String name, InMemoryEventSource<?> source, StagedInput<?> staging) {}
     private final List<Input> inputs = new CopyOnWriteArrayList<>();
-    private record Loss(long discarded, long failures) {
-        Loss plus(Loss other) { return new Loss(discarded + other.discarded, failures + other.failures); }
+    private record Loss(long discarded, long failures, long refused) {
+        Loss plus(Loss other) {
+            return new Loss(discarded + other.discarded, failures + other.failures, refused + other.refused);
+        }
     }
     private final java.util.Map<String, Loss> retired = new java.util.HashMap<>();
     private final List<DrainingEventSource> started = new ArrayList<>();
@@ -44,8 +46,8 @@ final class CoHostShutdownCoordinator {
     }
 
     private static void recordLoss(java.util.Map<String, Loss> totals, String name, StagedInput<?> staging) {
-        var loss = new Loss(staging.discarded(), staging.releaseFailures());
-        if (loss.discarded > 0 || loss.failures > 0) totals.merge(name, loss, Loss::plus);
+        var loss = new Loss(staging.discarded(), staging.releaseFailures(), staging.refused());
+        if (loss.discarded > 0 || loss.failures > 0 || loss.refused > 0) totals.merge(name, loss, Loss::plus);
     }
 
     boolean hasStaging() { return !inputs.isEmpty(); }
@@ -59,8 +61,14 @@ final class CoHostShutdownCoordinator {
     void request(long deadline) {
         publishUntil = deadline;
         for (var input : inputs) {
-            if (!input.staging.strict()) input.staging.fenceForDrain(ManagedAccess.OWNER, deadline);
+            if (!input.staging.strict() && !input.staging.pipe()) input.staging.fenceForDrain(ManagedAccess.OWNER, deadline);
         }
+    }
+
+    /** Pipe input accepted before the processor drain has reached its subscribers' queues. */
+    boolean pipesCaughtUp() {
+        for (var input : inputs) if (input.staging.pipe() && !input.staging.empty()) return false;
+        return true;
     }
 
     private boolean fenceSources() {
@@ -85,17 +93,21 @@ final class CoHostShutdownCoordinator {
                      EventFlowManager flow, boolean firstTurn) {
         if (firstTurn) {
             for (var input : inputs) {
-                if (delegates.contains(input.source)) input.staging.fenceForDrain(ManagedAccess.OWNER, publishUntil);
+                boolean hosted = delegates.contains(input.source);
+                if (hosted && input.staging.pipe()) continue;
+                if (hosted) input.staging.fenceForDrain(ManagedAccess.OWNER, publishUntil);
                 else input.staging.terminate(ManagedAccess.OWNER);
             }
         }
         if (System.nanoTime() - publishUntil >= 0) {
-            for (var input : inputs) if (!input.staging.strict()) input.staging.terminate(ManagedAccess.OWNER);
+            for (var input : inputs) {
+                if (!input.staging.strict() && !input.staging.pipe()) input.staging.terminate(ManagedAccess.OWNER);
+            }
             for (var input : inputs) input.staging.discardStaged(ManagedAccess.OWNER, 8192);
         }
         if (!fenceSources()) return Progress.RETRY;
         for (var source : fenced) if (!source.inputDrained()) return Progress.PENDING;
-        for (var input : inputs) if (!input.staging.empty()) return Progress.PENDING;
+        for (var input : inputs) if (!input.staging.pipe() && !input.staging.empty()) return Progress.PENDING;
         if (!flow.flushPending(owner.hostedServices())) return Progress.PENDING;
         admissionDrained = true;
         return Progress.READY;
@@ -150,6 +162,7 @@ final class CoHostShutdownCoordinator {
         totals.forEach((name, loss) -> {
             if (loss.discarded > 0) warnings.add(group + ": " + name + " discarded " + loss.discarded + " staged items");
             if (loss.failures > 0) warnings.add(group + ": " + name + " unconfirmed releases: " + loss.failures);
+            if (loss.refused > 0) warnings.add(group + ": " + name + " refused " + loss.refused + " pipe writes after its input closed");
         });
         if (flushFailed) warnings.add(group + ": replies not confirmed flushed");
     }

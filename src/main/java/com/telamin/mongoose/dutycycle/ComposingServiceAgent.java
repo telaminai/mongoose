@@ -331,8 +331,11 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 case READY -> { }
             }
         }
+        // Pipe sources stay with the owner until it closes: their producers are drained after source removal.
         if (removeOnOwner(s -> s.exportedService().instance() instanceof com.telamin.mongoose.service.EventSource
-                && !(s.exportedService().instance() instanceof DrainingEventSource))) request.complete(true);
+                && !(s.exportedService().instance() instanceof DrainingEventSource)
+                && !(s.exportedService().instance() instanceof InMemoryEventSource<?> memory
+                     && com.telamin.mongoose.connector.memory.StagedInput.of(memory).pipe()))) request.complete(true);
     }
 
     @Override
@@ -481,6 +484,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     boolean flushFailed() { return managed != null && managed.drain.flushFailed(); }
+
+    public boolean pipeInputCaughtUp() {
+        Thread owner = agentThread;
+        return closed || managed == null || endedAbnormally || contained
+                || (owner != null && !owner.isAlive()) || managed.drain.pipesCaughtUp();
+    }
 
     int progressDuringStop() throws Exception {
         int work = super.doWork();

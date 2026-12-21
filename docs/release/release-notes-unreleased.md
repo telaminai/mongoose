@@ -14,7 +14,8 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   at the first guest turn. Later subscriptions and remote readers are outside it.
 - If shutdown arrives during startup after the processor groups are active,
   managed feeds finish their completion callbacks on the owner and drain under
-  the existing deadline. Earlier cancellation can discard staged input.
+  the existing deadline. If even one processor group is still starting, shutdown can
+  discard and report staged boot input, including input for an active reader.
 - Recoverable completion failures withdraw the affected feeds. The owner
   attempts remaining callbacks before reporting the first failure. Boot can
   already have returned. An `Error` can end the entire group.
@@ -31,6 +32,20 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   budget, then discard and count unpublished staging;
   published queues still drain. Use `StagedInput.of(source).tryOffer(item)` to handle refusal without an exception.
   `DrainingEventSource` retains strict input draining.
+- During shutdown, co-hosted `HandlerPipe` sources stay open while processors
+  drain. As with a dedicated pipe, an outside thread calling
+  `pipe.getSource().offer(item)` can now submit until the owner closes.
+  Stop external producers before shutdown. Late submissions can miss the drain.
+  Use `pipe.sink().accept(item)` for processor writes. A closed co-hosted
+  pipe counts refused sink writes and releases their pooled references.
+  A plain co-hosted feed still throws on a fenced non-null `offer()`, even
+  when the caller is a processor.
+- Dedicated strict in-memory feeds now publish up to 64 staged items per turn
+  so the owner can process shutdown requests under continuous input. They
+  continue draining across turns. Ordinary dedicated feeds still drain to empty.
+- Runtime exceptions from custom counters or health services during standard
+  counter and health-check setup or service gauge updates are now logged as
+  warnings. Registration and lifecycle operations continue.
 - Co-hosted feeds require owner acknowledgement before teardown. Explicit
   removal of a live co-hosted feed is refused. Hot replacement is deferred.
   Ordinary workers keep Agrona activation and error reporting. See the

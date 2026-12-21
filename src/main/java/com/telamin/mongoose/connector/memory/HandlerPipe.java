@@ -16,10 +16,10 @@ import java.util.function.Function;
 /**
  * HandlerPipe is a lightweight, in-VM pipe for talking between event handlers.
  * It exposes a MessageSink on the publish side and an {@link InMemoryEventSource}
- * on the receive side. Any value sent to the sink is immediately forwarded to the
- * event source using {@link InMemoryEventSource#publishNow(Object)} so it will be
- * dispatched to subscribers according to the source's lifecycle and wrapping
- * configuration.
+ * on the receive side. On a shared owner, writes from another thread
+ * are staged for publication on the owner. Other writes publish immediately.
+ * During shutdown a co-hosted pipe accepts writes until owner closure. A refused
+ * sink write is counted and releases the transferred pooled reference.
  *
  * <p>Typical usage:
  * <pre>
@@ -62,6 +62,7 @@ public class HandlerPipe<T> {
      */
     public HandlerPipe(@NonNull String feedName) {
         this.source = new InMemoryEventSource<>();
+        this.source.staging.markPipe();
         this.source.setName(feedName);
         this.sink = new PipeSink();
     }
