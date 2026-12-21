@@ -66,25 +66,13 @@ public final class StagedInput<T> {
         volatile long cutoff = -1;
         volatile boolean discarding;
         boolean claimed;
-        boolean waitForReaders;
-        Runnable replay;
         long deadline;
         volatile boolean timed;
         final AtomicLong discarded = new AtomicLong();
         final AtomicLong releaseFailures = new AtomicLong();
 
-        void replayAfterSubscriptions() {
-            waitForReaders = false;
-            if (replay != null) {
-                var action = replay;
-                replay = null;
-                action.run();
-            }
-        }
-
         @Override <E> int drain(StagedInput<E> input, InMemoryEventSource<E> source) {
             if (discarding) return 0;
-            replayAfterSubscriptions();
             if (owner == null) return super.drain(input, source);
             int count = 0;
             E item;
@@ -134,20 +122,11 @@ public final class StagedInput<T> {
         managed().claimed = false;
     }
 
-    public void awaitSubscriptions(ManagedAccess access) {
-        Objects.requireNonNull(access);
-        managed().waitForReaders = true;
-    }
-
-    boolean deferReplay(Runnable replay) {
-        if (!(policy instanceof Gate gate) || !gate.waitForReaders) return false;
-        gate.replay = replay;
-        return true;
-    }
-
-    public void replayBeforeDrain(ManagedAccess access) {
-        Objects.requireNonNull(access);
-        if (policy instanceof Gate gate && !gate.discarding) gate.replayAfterSubscriptions();
+    /** A refused managed source needs a fresh managed claim to reopen admission. */
+    public static void checkOrdinaryRegistration(Object instance) {
+        if (instance instanceof InMemoryEventSource<?> source && source.staging.cutoff() >= 0) {
+            throw new IllegalStateException("cannot register a fenced in-memory source as an ordinary feed");
+        }
     }
 
     public void bindSharedOwner(ManagedAccess access, Thread owner) {

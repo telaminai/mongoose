@@ -74,16 +74,24 @@ idempotent. Moving a registered group to another thread is unsupported.
 Each registration queues its own startup action. A dedicated group runs ordinary
 delegates through Agrona. Adding the first strict source installs a mixed duty cycle
 that keeps the existing Agrona delegates and runs strict sources on that same
-thread. Managed delegates complete startup on that owner before the server
-publishes them for injection. A managed worker cannot depend on a later sibling
-during startup. The group waits for the server signal before dispatching managed
-work. In-memory cache replay waits for subscriptions. A failed managed feed that
+thread. Managed workers finish startup before publication for injection. They
+cannot depend on a later sibling during startup. A strict delegate's `onStart`
+can run before an ordinary sibling registered earlier.
+
+Managed feeds at boot are visible for subscription after `onStart`. The owner
+runs their `startComplete` after the group startup signal and before the first
+feed turn, including when shutdown overtakes that turn. This lets file caches,
+custom feeds and startup status reports reach boot subscribers. A failure
+withdraws the feed and closes its delegate without retrying the callback.
+Runtime additions still complete before publication. A failed managed feed that
 has bound a publisher reserves that name until restart. After boot, add a strict
 source only to a running dedicated group or a configured co-host.
 An immediate host mailbox refusal discards pre-staged items before returning
 the source for retry. Further offers are refused until the next managed
-registration, which starts with empty staging. Shutdown
-installs the removal sequence on the owner. The processor changes its guest
+registration, which starts with empty staging. Ordinary registration of a
+fenced source is refused.
+
+Shutdown installs the removal sequence on the owner. The processor changes its guest
 callback only when the active set changes. Each new group waits for the local
 queue readers pending at its first turn to start or be cancelled. Existing groups
 keep running, and later subscriptions do not extend that wait. A failed initial
@@ -123,7 +131,9 @@ They retain the existing lifecycle limitations. A delegate that never starts may
 never receive `onClose`. A sibling can retain an injected service whose delegate
 failed to start. An ordinary mixed group warns and continues after the five-second
 removal cap. Its stop can overlap a callback. A shared owner or a group with a
-strict feed requires confirmed removal. Retry after the owner returns. Removing an
+strict feed requires confirmed removal. Retry after the owner returns.
+Keep blocking readers that depend on `stop()` in a separate ordinary group.
+Sharing a strict group with such a reader can prevent every retry from completing. Removing an
 ordinary feed explicitly can lead to another stop at shutdown. Do not rely on
 feed-name reuse to reset pending publications, cached data or acknowledgements.
 

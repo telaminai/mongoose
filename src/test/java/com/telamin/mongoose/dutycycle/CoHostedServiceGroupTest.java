@@ -571,6 +571,11 @@ class CoHostedServiceGroupTest {
             assertEquals(3, StagedInput.of(source).discarded());
             assertFalse(StagedInput.of(source).tryOffer("late"));
             pools.remove(Buffer.class);
+            var dedicated = EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                    .agent("dedicated", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(dedicated));
+            assertThrows(IllegalStateException.class, () -> server.registerEventSource("web", source));
+            assertFalse(server.registeredServices().containsKey("web"));
             release.countDown();
             assertTrue(drained.await(5, java.util.concurrent.TimeUnit.SECONDS));
             server.registerWorkerService(service);
@@ -1542,5 +1547,96 @@ class CoHostedServiceGroupTest {
         }
         assertEquals(1, ordinary.stops.get());
         assertEquals(1, strict.stops.get());
+    }
+
+    private MongooseServer bootSource(com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService<String> source,
+                                      boolean shared) {
+        var idle = new SleepingMillisIdleStrategy(1);
+        source.setName("web");
+        var config = MongooseServerConfig.builder()
+                .addProcessorGroup(EventProcessorGroupConfig.builder().agentName("pg").idleStrategy(idle)
+                        .put("reader", new EventProcessorConfig(new Recorder())).build())
+                .addEventFeed(EventFeedConfig.builder().instance(source).name("web").broadcast(true)
+                        .agent("source", idle).build());
+        if (shared) config.addThread(ThreadConfig.builder().agentName("source").coHostProcessorGroup("pg").build());
+        return MongooseServer.bootServer(config.build(), rec -> {});
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void cachedFileReplaysToBootSubscribers(boolean shared, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        var lines = List.of("l1", "l2", "l3");
+        var file = Files.write(dir.resolve("lines.txt"), lines);
+        var source = new com.telamin.mongoose.connector.file.FileEventSource();
+        source.setFilename(file.toString());
+        source.setReadStrategy(com.telamin.mongoose.config.ReadStrategy.EARLIEST);
+        source.setCacheEventLog(true);
+        var server = bootSource(source, shared);
+        try {
+            await(() -> EVENTS.size() >= 3, "boot file cache delivered");
+        } finally { assertTrue(server.shutdown().complete()); }
+        assertEquals(lines, EVENTS);
+    }
+
+    static class StartupSource extends com.telamin.mongoose.service.extension.AbstractAgentHostedEventSourceService<String> {
+        final List<Thread> callbacks = new CopyOnWriteArrayList<>();
+        boolean sent;
+        StartupSource() { super("web"); }
+        public void start() { callbacks.add(Thread.currentThread()); output.setCacheEventLog(true); output.cache("cached"); }
+        public void startComplete() {
+            callbacks.add(Thread.currentThread());
+            output.startComplete();
+            output.publish("completion");
+        }
+        public int doWork() {
+            if (!sent && callbacks.size() >= 2) {
+                sent = true;
+                callbacks.add(Thread.currentThread());
+                output.publish("live");
+                return 1;
+            }
+            return 0;
+        }
+        public void stop() {}
+    }
+
+    static final class StrictStartupSource extends StartupSource implements com.telamin.mongoose.service.DrainingEventSource {
+        public void stopAdmitting() {}
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void dedicatedStartupPublicationsReachSubscribers(boolean strict) throws Exception {
+        var source = strict ? new StrictStartupSource() : new StartupSource();
+        var server = bootSource(source, false);
+        try {
+            await(() -> EVENTS.contains("live"), "live event delivered");
+        } finally { assertTrue(server.shutdown().complete()); }
+        assertEquals(List.of("cached", "completion", "live"), EVENTS);
+        assertEquals(3, source.callbacks.size());
+        assertEquals(1, Set.copyOf(source.callbacks).size());
+    }
+
+    @Test
+    void failedBootCompletionWithdrawsSourceAndNeverRunsIt() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var closes = new java.util.concurrent.atomic.AtomicInteger();
+        var ticks = new java.util.concurrent.atomic.AtomicInteger();
+        var source = new StartupSource() {
+            public void startComplete() {
+                calls.incrementAndGet();
+                throw new IllegalStateException("injected completion failure");
+            }
+            public int doWork() { return ticks.incrementAndGet(); }
+            public void onClose() { closes.incrementAndGet(); }
+        };
+        var server = bootSource(source, true);
+        try {
+            await(() -> closes.get() != 0 && !server.registeredServices().containsKey("web"),
+                    "failed source withdrawn");
+        } finally { assertTrue(server.shutdown().complete()); }
+        assertEquals(1, calls.get());
+        assertEquals(1, closes.get());
+        assertEquals(0, ticks.get());
     }
 }

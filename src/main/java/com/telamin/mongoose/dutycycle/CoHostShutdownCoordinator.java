@@ -51,6 +51,8 @@ final class CoHostShutdownCoordinator {
 
     void started(DrainingEventSource source) { started.add(source); }
 
+    void failed(DrainingEventSource source) { started.removeIf(candidate -> candidate == source); }
+
     void closeDeadline(long deadline) { closeDeadline = deadline; }
 
     void request(long deadline) {
@@ -86,7 +88,6 @@ final class CoHostShutdownCoordinator {
                 else input.staging.terminate(ManagedAccess.OWNER);
             }
         }
-        for (var input : inputs) input.staging.replayBeforeDrain(ManagedAccess.OWNER);
         if (System.nanoTime() - publishUntil >= 0) {
             for (var input : inputs) if (!input.staging.strict()) input.staging.terminate(ManagedAccess.OWNER);
             for (var input : inputs) input.staging.discardStaged(ManagedAccess.OWNER, 8192);

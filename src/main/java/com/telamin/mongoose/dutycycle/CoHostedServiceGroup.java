@@ -2,7 +2,9 @@
 package com.telamin.mongoose.dutycycle;
 
 import com.telamin.mongoose.service.DrainingEventSource;
+import com.telamin.mongoose.service.EventSource;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.function.Predicate;
 
@@ -15,6 +17,7 @@ final class CoHostedServiceGroup {
     private final ComposingServiceAgent owner;
     final CoHostShutdownCoordinator drain = new CoHostShutdownCoordinator();
     private final ArrayList<ServiceAgent<?>> active = new ArrayList<>();
+    private final ArrayDeque<ServiceAgent<?>> bootSources = new ArrayDeque<>();
     private int next;
 
     CoHostedServiceGroup(ComposingServiceAgent owner) {
@@ -43,10 +46,12 @@ final class CoHostedServiceGroup {
             reserved = true;
             owner.prepare(service, true);
             service.delegate().onStart();
-            // Complete privately on the owner. Processors joining at boot need the
-            // ready service for their subscriptions, before the first guest turn.
-            service.exportedService().startComplete();
+            // Boot feeds must be discoverable for subscriptions before they replay.
+            // Workers and runtime additions still complete privately.
+            boolean bootFeed = service.exportedService().instance() instanceof EventSource<?> && !owner.startupComplete();
+            if (!bootFeed) service.exportedService().startComplete();
             owner.publish(service);
+            if (bootFeed) bootSources.addLast(service);
             active.add(service);
             if (service.exportedService().instance() instanceof DrainingEventSource source) drain.started(source);
         } catch (RuntimeException | Error failed) {
@@ -55,7 +60,24 @@ final class CoHostedServiceGroup {
         }
     }
 
+    // Called only on the owner, including when shutdown overtakes the first turn.
+    void completeBootSources() {
+        while (!bootSources.isEmpty()) {
+            var service = bootSources.removeFirst();
+            try {
+                if (!owner.startupComplete()) throw new IllegalStateException("stopped before source startup");
+                service.exportedService().startComplete();
+            } catch (RuntimeException | Error failure) {
+                active.removeIf(candidate -> candidate == service);
+                if (service.exportedService().instance() instanceof DrainingEventSource source) drain.failed(source);
+                owner.activationFailed(service, failure, true);
+                throw failure;
+            }
+        }
+    }
+
     int doWork() throws Exception {
+        if (!bootSources.isEmpty()) completeBootSources();
         int work = 0;
         while (next < active.size()) work += active.get(next++).delegate().doWork();
         next = 0;

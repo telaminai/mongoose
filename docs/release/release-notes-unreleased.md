@@ -7,6 +7,17 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
 - See the [threading model](../architecture/threading-model.md#optional-co-hosting) for
   placement, push overload and shutdown restrictions. Existing groups keep separate
   threads by default. A shared owner does not spin on full queues.
+- At boot, co-hosted and strict feeds are available for subscriptions before
+  their owner calls `startComplete()`. Cached input and completion-time events
+  then reach boot subscribers. The local reader barrier covers readers pending
+  at the first guest turn. Later subscriptions and remote readers are outside it.
+- Managed workers complete before publication. A strict source may start before
+  an ordinary sibling registered earlier. Avoid dependencies on later siblings.
+- Keep ordinary readers that require `stop()` to unblock away from strict groups.
+  An owner blocked in such a reader cannot acknowledge shutdown, even on retry.
+- An initial full-mailbox refusal discards staged input and fences the source.
+  Retry through managed registration. Ordinary registration of the fenced
+  instance is rejected.
 - Plain co-hosted in-memory feeds attempt publication for half the shutdown removal
   budget, then discard and count unpublished staging;
   published queues still drain. Use `StagedInput.of(source).tryOffer(item)` to handle refusal without an exception.
@@ -19,6 +30,9 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
 - Ordinary mixed groups keep the five-second removal cap. A timeout logs a warning
   and shutdown proceeds, allowing a blocking reader to be released by `stop()`.
   Groups containing a strict feed require confirmation and can need a retry.
+- Changes visible to ordinary applications include logging recoverable counter
+  setup and health-gauge failures while continuing registration and retirement.
+  Agent close failures can surface wrapped in `IllegalStateException`.
 - A configuration failure now triggers cleanup of the partially configured server.
   If cleanup cannot finish, `BootFailedException` exposes the server and stop result
   for retry. This also applies without co-hosting.
@@ -29,3 +43,6 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
 - Control enums and the sealed control-effect hierarchy gained co-host variants.
   Recompile and update exhaustive switches. Control audit traces can include the new
   co-host rules, even when no service shares a thread.
+- Two inherited ordinary lifecycle limitations remain. An explicitly removed
+  feed can receive another stop at shutdown, and an ordinary worker can start
+  after its initialization threw.

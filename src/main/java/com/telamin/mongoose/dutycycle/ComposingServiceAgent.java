@@ -112,6 +112,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 registerManaged(service);
                 return;
             }
+            StagedInput.checkOrdinaryRegistration(service.exportedService().instance());
             hostedAgents.add(service);
         }
         // Preserve Agrona's two mailboxes. Never wait under the group lock.
@@ -304,6 +305,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     private void quiesce(java.util.concurrent.CompletableFuture<Boolean> request) {
+        if (managed != null) managed.completeBootSources();
         boolean first = !stopping;
         stopRegistrations();
         if (managed != null) {
@@ -482,11 +484,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         if (managedStart) mongooseServer.connectManaged(ManagedAccess.OWNER, exported, coHostedBy != null);
         else mongooseServer.registerAgentService(exported);
         Object instance = exported.instance();
-        if (managedStart && !startUpComplete && instance instanceof InMemoryEventSource<?> memory) {
-            StagedInput.of(memory).awaitSubscriptions(ManagedAccess.OWNER);
-        }
-        if (coHostedBy != null) {
-            if (instance instanceof InMemoryEventSource<?> memory) StagedInput.of(memory).bindSharedOwner(ManagedAccess.OWNER, agentThread);
+        if (coHostedBy != null && instance instanceof InMemoryEventSource<?> memory) {
+            StagedInput.of(memory).bindSharedOwner(ManagedAccess.OWNER, agentThread);
         }
         exported.start();
         if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());

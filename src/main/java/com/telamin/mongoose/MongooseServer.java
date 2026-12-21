@@ -12,6 +12,7 @@ import com.telamin.fluxtion.runtime.audit.LogRecordListener;
 import com.telamin.fluxtion.runtime.service.Service;
 import com.telamin.fluxtion.runtime.service.ServiceRegistryNode;
 import com.telamin.mongoose.config.MongooseServerConfig;
+import com.telamin.mongoose.connector.memory.StagedInput;
 import com.telamin.mongoose.dispatch.EventFlowManager;
 import com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent;
 import com.telamin.mongoose.dutycycle.ComposingServiceAgent;
@@ -747,6 +748,7 @@ public class MongooseServer implements MongooseServerController {
     }
 
     private void reserveServiceName(Service<?> service) {
+        StagedInput.checkOrdinaryRegistration(service.instance());
         String serviceName = service.serviceName();
         if (service.instance() instanceof EventSource<?> && flowManager.conflictsWithManagedFeed(serviceName, service.instance(), false)) {
             throw new IllegalStateException("managed feed remains bound until restart: " + serviceName);
@@ -1228,7 +1230,7 @@ public class MongooseServer implements MongooseServerController {
         }
     }
 
-    /** The owner has completed every startup callback. Publish once, outside user callbacks. */
+    /** Boot feeds are published for subscription before their completion callback. */
     public void publishManaged(ManagedAccess access, Service<?> service) {
         java.util.Objects.requireNonNull(access);
         String name = service.serviceName();
@@ -1239,6 +1241,12 @@ public class MongooseServer implements MongooseServerController {
     public void cancelManaged(ManagedAccess access, Service<?> service) {
         Objects.requireNonNull(access);
         try {
+            if (registeredServices.get(service.serviceName()) == service) {
+                // A deferred boot callback failed after the feed was available to subscribers.
+                flipServiceUp(service.serviceName(), 0);
+                removeService(service.serviceName(), service);
+                return;
+            }
             // Bound feeds retain their publisher and final lifecycle owner until shutdown.
             if (!flowManager.knowsEventSource(service.instance())) {
                 try { service.stop(); }
@@ -1312,6 +1320,8 @@ public class MongooseServer implements MongooseServerController {
                     || dedicated.group().status() != DynamicCompositeAgent.Status.ACTIVE)) {
                 throw new IllegalStateException("strict source needs a running dedicated group: " + agentGroup);
             }
+        } else {
+            StagedInput.checkOrdinaryRegistration(service.exportedService().instance());
         }
         IdleStrategy idleStrategy = mongooseServerConfig.lookupIdleStrategyWhenNull(service.idleStrategy(), service.agentGroup());
         log.info("registerWorkerService:" + service + " agentGroup:" + agentGroup + " idleStrategy:" + idleStrategy);
