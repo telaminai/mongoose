@@ -20,7 +20,18 @@ import java.util.logging.Level;
 /** Optional per-group input and reply barrier. No user callback runs on the shutdown caller. */
 @Log
 final class CoHostShutdownCoordinator {
-    private record Input(String name, InMemoryEventSource<?> source, StagedInput<?> staging) {}
+    private static final class Input {
+        final String name;
+        final InMemoryEventSource<?> source;
+        final StagedInput<?> staging;
+        volatile long acceptedAtDrain = -1;
+
+        Input(String name, InMemoryEventSource<?> source) {
+            this.name = name;
+            this.source = source;
+            this.staging = StagedInput.of(source);
+        }
+    }
     private final List<Input> inputs = new CopyOnWriteArrayList<>();
     private record Loss(long discarded, long failures, long refused) {
         Loss plus(Loss other) {
@@ -28,6 +39,8 @@ final class CoHostShutdownCoordinator {
         }
     }
     private final java.util.Map<String, Loss> retired = new java.util.HashMap<>();
+    // A failed pipe may still have live sink references. Keep its counters, not its publisher.
+    private final java.util.Map<StagedInput<?>, String> retiredPipes = new IdentityHashMap<>();
     private final List<DrainingEventSource> started = new ArrayList<>();
     private final Set<DrainingEventSource> fenced = Collections.newSetFromMap(new IdentityHashMap<>());
     private boolean admissionDrained;
@@ -36,12 +49,14 @@ final class CoHostShutdownCoordinator {
     private long publishUntil;
 
     void track(String name, InMemoryEventSource<?> source) {
-        inputs.add(new Input(name, source, StagedInput.of(source)));
+        inputs.add(new Input(name, source));
     }
 
     synchronized void retireFailed(String name, InMemoryEventSource<?> source) {
         if (inputs.removeIf(input -> input.source == source && input.name.equals(name))) {
-            recordLoss(retired, name, StagedInput.of(source));
+            var staging = StagedInput.of(source);
+            if (staging.pipe()) retiredPipes.put(staging, name);
+            else recordLoss(retired, name, staging);
         }
     }
 
@@ -67,7 +82,14 @@ final class CoHostShutdownCoordinator {
 
     /** Pipe input accepted before the processor drain has reached its subscribers' queues. */
     boolean pipesCaughtUp() {
-        for (var input : inputs) if (input.staging.pipe() && !input.staging.empty()) return false;
+        for (var input : inputs) {
+            if (!input.staging.pipe()) continue;
+            // Snapshot on each poll before the queue check. A handler can still be
+            // executing after its last dequeue and write after this observation.
+            long accepted = input.staging.accepted();
+            if (input.staging.published() + input.staging.discarded() != accepted) return false;
+            input.acceptedAtDrain = accepted;
+        }
         return true;
     }
 
@@ -158,7 +180,15 @@ final class CoHostShutdownCoordinator {
 
     synchronized void warnings(String group, List<String> warnings) {
         var totals = new java.util.HashMap<>(retired);
-        for (var input : inputs) recordLoss(totals, input.name, input.staging);
+        retiredPipes.forEach((staging, name) -> recordLoss(totals, name, staging));
+        for (var input : inputs) {
+            recordLoss(totals, input.name, input.staging);
+            long baseline = input.acceptedAtDrain;
+            if (baseline < 0) continue;
+            long late = input.staging.accepted() - baseline;
+            if (late > 0) warnings.add(group + ": " + input.name + " accepted " + late
+                    + " pipe write(s) after the last drain check, delivery unconfirmed");
+        }
         totals.forEach((name, loss) -> {
             if (loss.discarded > 0) warnings.add(group + ": " + name + " discarded " + loss.discarded + " staged items");
             if (loss.failures > 0) warnings.add(group + ": " + name + " unconfirmed releases: " + loss.failures);

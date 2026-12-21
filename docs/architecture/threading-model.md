@@ -131,6 +131,10 @@ pipe input before checking processor queues so that publication between the two
 checks is visible. At the admission fence a refused sink write returns normally,
 counts a refusal and releases one pooled reference. Direct `pipe.getSource().offer()`
 still throws after the fence. Stop outside producers before initiating shutdown.
+A dequeued event can still be executing when all queues look empty. Check
+`shutdownReport()` for co-hosted pipe writes accepted after the last drain
+check. These writes may have reached readers or missed them during teardown.
+Dedicated pipes have the same delivery limitation without a late-write warning.
 
 At shutdown a running **plain co-hosted** `InMemoryEventSource` rejects new input and
 uses the first half of the shared removal budget to publish staged items, up to 64
