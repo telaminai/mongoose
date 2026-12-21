@@ -216,7 +216,14 @@ class OrdinarySourceShutdownTest {
                 });
             }
             public void stop() { otherStops.incrementAndGet(); }
-            private boolean publishPosition() { return output.tryPublish("positioned", 42L); }
+            boolean ready;
+            boolean published;
+            public void startComplete() { super.startComplete(); ready = true; }
+            public int doWork() {
+                if (!ready || published) return 0;
+                published = output.tryPublish("positioned", 42L);
+                return published ? 1 : 0;
+            }
         };
         live.setName("live");
         other.setName("other");
@@ -230,7 +237,6 @@ class OrdinarySourceShutdownTest {
                 .build(), r -> {});
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS));
-            assertTrue(other.publishPosition());
             assertTrue(processed.await(3, TimeUnit.SECONDS));
             assertTrue(commits.isEmpty());
             assertTrue(server.shutdown().complete());
