@@ -597,7 +597,7 @@ public class EventFlowManager {
                         eventSource));
 
         EventToQueuePublisher<T> queuePublisher = (EventToQueuePublisher<T>) eventSourceQueuePublisher.queuePublisher();
-        if (queuePublisher.hasSharedOwner() && eventSourceQueuePublisher.eventSource() != eventSource) {
+        if (eventSourceQueuePublisher.eventSource() != eventSource && managed(eventSourceQueuePublisher)) {
             throw new IllegalStateException("cannot replace co-hosted feed " + sourceName);
         }
         FeedOverloadSettings overload = overloadByFeed.get(sourceName);
@@ -627,8 +627,24 @@ public class EventFlowManager {
         return true;
     }
 
+    private static boolean managed(EventSource_QueuePublisher<?> entry) {
+        return entry.queuePublisher().hasSharedOwner()
+                || entry.eventSource() instanceof com.telamin.mongoose.service.DrainingEventSource;
+    }
+
+    /** A retained publisher owns both its name and the physical feed until shutdown. */
+    public boolean conflictsWithManagedFeed(String name, Object instance, boolean joiningManaged) {
+        var named = eventSourceToQueueMap.get(new EventSourceKey<>(name));
+        if (named != null && (joiningManaged || managed(named))) return true;
+        for (var entry : eventSourceToQueueMap.values()) {
+            if (entry.eventSource() == instance && (joiningManaged || managed(entry))) return true;
+        }
+        return false;
+    }
+
     /** Called on the actual host during activation, after service injection. */
-    public void bindSharedOwner(Object source) {
+    public void bindSharedOwner(com.telamin.mongoose.dutycycle.ManagedAccess access, Object source) {
+        Objects.requireNonNull(access);
         eventSourceToQueueMap.forEach((key, entry) -> {
             if (entry.eventSource() == source) entry.queuePublisher().sharedOwner(Thread.currentThread());
         });

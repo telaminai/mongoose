@@ -2,6 +2,7 @@
 package com.telamin.mongoose.connector.memory;
 
 import com.telamin.mongoose.internal.QueuePayload;
+import com.telamin.mongoose.dutycycle.ManagedAccess;
 import lombok.extern.java.Log;
 
 import java.util.Objects;
@@ -64,13 +65,26 @@ public final class StagedInput<T> {
         volatile Thread owner;
         volatile long cutoff = -1;
         volatile boolean discarding;
+        boolean claimed;
+        boolean waitForReaders;
+        Runnable replay;
         long deadline;
         volatile boolean timed;
-        volatile long discarded;
-        volatile long releaseFailures;
+        final AtomicLong discarded = new AtomicLong();
+        final AtomicLong releaseFailures = new AtomicLong();
+
+        void replayAfterSubscriptions() {
+            waitForReaders = false;
+            if (replay != null) {
+                var action = replay;
+                replay = null;
+                action.run();
+            }
+        }
 
         @Override <E> int drain(StagedInput<E> input, InMemoryEventSource<E> source) {
             if (discarding) return 0;
+            replayAfterSubscriptions();
             if (owner == null) return super.drain(input, source);
             int count = 0;
             E item;
@@ -99,7 +113,45 @@ public final class StagedInput<T> {
         return gate;
     }
 
-    public void bindSharedOwner(Thread owner) {
+    /** A source can have only one pending or live managed registration, across groups. */
+    public synchronized void claim(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        if (policy == OPEN || managed().claimed) throw new IllegalStateException("input already owned");
+        synchronized (pending) {
+            // A refused initial attachment remains fenced until explicit re-registration.
+            if (cutoff() >= 0) {
+                if (!empty() || releaseFailures() != 0) throw new IllegalStateException("input cleanup incomplete");
+                accepted.set(0);
+                published.set(0);
+                policy = new Gate();
+            }
+            managed().claimed = true;
+        }
+    }
+
+    public synchronized void allowRetry(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        managed().claimed = false;
+    }
+
+    public void awaitSubscriptions(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        managed().waitForReaders = true;
+    }
+
+    boolean deferReplay(Runnable replay) {
+        if (!(policy instanceof Gate gate) || !gate.waitForReaders) return false;
+        gate.replay = replay;
+        return true;
+    }
+
+    public void replayBeforeDrain(ManagedAccess access) {
+        Objects.requireNonNull(access);
+        if (policy instanceof Gate gate && !gate.discarding) gate.replayAfterSubscriptions();
+    }
+
+    public void bindSharedOwner(ManagedAccess access, Thread owner) {
+        Objects.requireNonNull(access);
         managed().owner = Objects.requireNonNull(owner);
     }
 
@@ -125,19 +177,20 @@ public final class StagedInput<T> {
     public long accepted() { return accepted.get(); }
     public long published() { return published.get(); }
     public long cutoff() { return policy instanceof Gate gate ? gate.cutoff : -1; }
-    public long discarded() { return policy instanceof Gate gate ? gate.discarded : 0; }
-    public long releaseFailures() { return policy instanceof Gate gate ? gate.releaseFailures : 0; }
+    public long discarded() { return policy instanceof Gate gate ? gate.discarded.get() : 0; }
+    public long releaseFailures() { return policy instanceof Gate gate ? gate.releaseFailures.get() : 0; }
     public boolean empty() { return published.get() + discarded() == accepted.get(); }
     public boolean strict() { return strict; }
 
-    public void fenceInput() {
+    private void fenceInput() {
         Gate g = managed();
         synchronized (pending) {
             if (g.cutoff < 0) g.cutoff = accepted.get();
         }
     }
 
-    public void fenceForDrain(long deadline) {
+    public void fenceForDrain(ManagedAccess access, long deadline) {
+        Objects.requireNonNull(access);
         Gate g = managed();
         if (!strict && !g.timed) {
             g.deadline = deadline;
@@ -147,12 +200,14 @@ public final class StagedInput<T> {
     }
 
     /** Terminal only. Never use this for a retryable strict input timeout. */
-    public void terminate() {
+    public void terminate(ManagedAccess access) {
+        Objects.requireNonNull(access);
         managed().discarding = true;
         fenceInput();
     }
 
-    public void discardStaged(int limit) {
+    public void discardStaged(ManagedAccess access, int limit) {
+        Objects.requireNonNull(access);
         if (!(policy instanceof Gate g) || g.cutoff < 0 || (strict && !g.discarding)) return;
         g.discarding = true;
         for (int i = 0; i < limit; i++) {
@@ -162,15 +217,15 @@ public final class StagedInput<T> {
                 var tracker = QueuePayload.trackerOf(item);
                 if (tracker != null) tracker.releaseReference();
             } catch (VirtualMachineError fatal) {
-                g.releaseFailures++;
+                g.releaseFailures.incrementAndGet();
                 throw fatal;
             } catch (Throwable failed) {
                 // The reset callback may already have returned the reference.
-                if (++g.releaseFailures == 1) {
+                if (g.releaseFailures.incrementAndGet() == 1) {
                     log.log(java.util.logging.Level.WARNING, "staged reference release failed", failed);
                 }
             } finally {
-                g.discarded++;
+                g.discarded.incrementAndGet();
             }
         }
     }

@@ -481,8 +481,9 @@ One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop
 1. Fence startup: ask an in-progress startup step to return, and wait for it.
 2. Request source removal from all mixed and co-hosted owners before waiting. Close ordinary
    feed-only groups concurrently. All share one deadline capped at 5 s; it is not divided by
-   the group count. A pending removal leaves shutdown incomplete, including for
-   ordinary mixed groups. Retry after the owner returns. Draining sources fence
+   the group count. A pending removal for a shared owner or a group with a strict feed
+   leaves shutdown incomplete. Retry after the owner returns. Ordinary mixed groups
+   warn and proceed at the bound. Their source stop can overlap a live callback. Draining sources fence
    admission and finish staged input on their owner; their final stop follows owner close.
    Active plain co-hosted in-memory feeds can publish admitted input until the midpoint
    of the original removal budget. They then discard unpublished staging in bounded
@@ -491,7 +492,7 @@ One deadline, `shutdownTimeoutMillis` (default 30 000 ms), covers the whole stop
    input is not an acknowledgement or a per-queue drop. The final shutdown report
    identifies the group, feed and loss count even when shutdown completes.
    A standalone feed-only runner still closing at the bound does not block processor close.
-   Delivery is then unconfirmed. With co-hosting or strict draining, source teardown waits for runner close.
+   Delivery is then unconfirmed. A strict feed retains its resources until its owner closes.
 3. Drain events already queued to processors, at most `shutdownDrainTimeoutMillis` (default 2000 ms). On expiry,
    log the pending count and proceed to release the queues; remaining entries may be dropped, not delivered.
 4. Close ordinary processor groups before those hosting services. Hosting groups keep workers

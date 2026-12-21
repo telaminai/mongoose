@@ -16,7 +16,6 @@ final class CoHostedServiceGroup {
     final CoHostShutdownCoordinator drain = new CoHostShutdownCoordinator();
     private final ArrayList<ServiceAgent<?>> active = new ArrayList<>();
     private int next;
-    private int completed;
 
     CoHostedServiceGroup(ComposingServiceAgent owner) {
         this.owner = owner;
@@ -26,7 +25,6 @@ final class CoHostedServiceGroup {
     int sharedTurn() throws Exception {
         owner.startPending();
         if (!owner.startupComplete()) return 0;
-        completeStarts();
         return owner.runAgrona() + doWork();
     }
 
@@ -34,26 +32,27 @@ final class CoHostedServiceGroup {
     // workers stay in Agrona and keep their normal activation order.
     int mixedTurn() throws Exception {
         owner.checkForAdded();
-        if (owner.startupComplete()) completeStarts();
-        return owner.runAgrona() + doWork();
+        int ordinary = owner.runAgrona();
+        return owner.startupComplete() ? ordinary + doWork() : ordinary;
     }
 
     void activate(ServiceAgent<?> service) {
+        boolean reserved = false;
         try {
-            owner.prepare(service);
+            owner.reserve(service);
+            reserved = true;
+            owner.prepare(service, true);
             service.delegate().onStart();
+            // Complete privately on the owner. Processors joining at boot need the
+            // ready service for their subscriptions, before the first guest turn.
+            service.exportedService().startComplete();
+            owner.publish(service);
             active.add(service);
             if (service.exportedService().instance() instanceof DrainingEventSource source) drain.started(source);
         } catch (RuntimeException | Error failed) {
-            owner.activationFailed(service, failed);
+            owner.activationFailed(service, failed, reserved);
             throw failed;
         }
-        // The delegate is now scheduled. A gauge failure cannot roll back activation.
-        owner.activated(service);
-    }
-
-    private void completeStarts() {
-        while (completed < active.size()) active.get(completed++).exportedService().startComplete();
     }
 
     int doWork() throws Exception {
@@ -86,7 +85,6 @@ final class CoHostedServiceGroup {
             }
             active.remove(i);
             if (i < next) next--;
-            if (i < completed) completed--;
             owner.closeDelegate(service);
         }
     }

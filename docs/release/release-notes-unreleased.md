@@ -16,9 +16,14 @@ See [Mongoose 1.2.0](release-notes-1.2.0.md) for pool and positioned feed migrat
   Ordinary workers keep Agrona activation and error reporting. See the
   [threading model](../architecture/threading-model.md#optional-co-hosting)
   for inherited limitations and the ordinary removal timeout.
-- Ordinary mixed groups now return an incomplete shutdown when a source
-  callback outlasts the five-second removal cap. Retry after the callback
-  returns. This prevents concurrent teardown even with a longer server deadline.
+- Ordinary mixed groups keep the five-second removal cap. A timeout logs a warning
+  and shutdown proceeds, allowing a blocking reader to be released by `stop()`.
+  Groups containing a strict feed require confirmation and can need a retry.
+- A configuration failure now triggers cleanup of the partially configured server.
+  If cleanup cannot finish, `BootFailedException` exposes the server and stop result
+  for retry. This also applies without co-hosting.
+- The generated Fluxtion control processor and its XML model include co-host rules.
+  Use the matching generated sources and model together.
 - `StopResult` keeps its six components. Use `shutdownReport()` to check completion
   and warnings together. Repeated calls after stop retain the final outcome.
 - Control enums and the sealed control-effect hierarchy gained co-host variants.

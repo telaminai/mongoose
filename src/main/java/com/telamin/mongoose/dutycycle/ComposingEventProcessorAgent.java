@@ -160,7 +160,8 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
      */
     private final java.util.Map<DataFlow, java.util.Set<Service<?>>> servicesDelivered = new java.util.IdentityHashMap<>();
     /** mongoose#55: readers whose last listener left, waiting for the composite to take them out. Agent thread only. */
-    private final List<EventQueueToEventProcessor> queueReadersToRemove = new ArrayList<>();
+    private final List<org.agrona.concurrent.Agent> queueReadersToRemove = new ArrayList<>();
+    private final Map<EventQueueToEventProcessor, org.agrona.concurrent.Agent> guardedReaders = new java.util.IdentityHashMap<>();
     private final MongooseServer mongooseServer;
     private final DeadWheelScheduler scheduler;
     private final Service<SchedulerService> schedulerService;
@@ -188,11 +189,13 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private static final class Guest {
         final ComposingServiceAgent group;
         boolean fenced;
+        Throwable readerFailure;
         Set<EventQueueToEventProcessor> initialReaders;
 
         Guest(ComposingServiceAgent group) { this.group = group; }
     }
 
+    private ComposingServiceAgent executingGuest;
     private final Map<String, Guest> coHostsByName = new java.util.LinkedHashMap<>();
     /** The running ones, whose duty cycle runs each turn: a snapshot, read by introspection and the server's stop. */
     private volatile Guest[] coHostsRunning = new Guest[0];
@@ -297,7 +300,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         scheduler.setProcessorFailureHandler(this::isolateFailedProcessor);
         this.eventsProcessedCounter = eventFlowManager.getCountersService().agentEventsCounter(roleName);
         this.idleCyclesCounter = eventFlowManager.getCountersService().agentIdleCyclesCounter(roleName);
-        this.control = new ControlDriver(roleName, CONTROL_QUEUE_CAPACITY, this, new ControlAuditSink(controlAuditCapacity()));
+        this.control = new ControlDriver(roleName, CONTROL_QUEUE_CAPACITY, this, new ControlAuditSink(controlAuditCapacity()),
+                input -> executingGuest != null && (input instanceof com.telamin.mongoose.control.event.CloseIntent
+                        || input instanceof com.telamin.mongoose.control.event.CoHostFailedIntent failed
+                        && executingGuest.roleName().equals(failed.name())));
         this.control.onOrphanCompletion(this::orphanCompletion);
         // a control request is in the processor's input order only on this group's own agent thread (fix review 7)
         java.util.function.BooleanSupplier ownThread = () -> {
@@ -671,6 +677,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 return 0;
             }
             int coHostWork = guestTurn.getAsInt();
+            if (deadControlFenced) return 0;
             checkQueueReaders();
             work += super.doWork();
             if (replayer != null) work += replayer.doWork();
@@ -828,11 +835,12 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
     private int runCoHosts(Guest[] running) {
         int work = 0;
         for (Guest guest : running) {
-            if (guest.fenced || !readersReady(guest, running)) continue;
+            if (guest.fenced || (guest.readerFailure == null && !readersReady(guest, running))) continue;
             ComposingServiceAgent hosted = guest.group;
-            Throwable ended = null;
+            Throwable ended = guest.readerFailure;
             try {
-                work += hosted.doWork();
+                executingGuest = hosted;
+                if (ended == null) work += hosted.doWork();
             } catch (VirtualMachineError fatal) {
                 throw fatal;
             } catch (org.agrona.concurrent.AgentTerminationException | Error terminal) {
@@ -845,6 +853,8 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                             "co-hosted service group '" + hosted.roleName() + "' threw on processor group '" + roleName()
                                     + "'; it runs on", failed, com.telamin.mongoose.service.error.ErrorEvent.Severity.WARNING);
                 }
+            } finally {
+                executingGuest = null;
             }
             if (ended != null) {
                 hosted.terminated();
@@ -858,6 +868,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                     guest.fenced = true;
                     refreshCoHostsRunning();
                 }
+            }
+            if (control.state() == ControlDriver.GroupState.DEAD) {
+                fenceDeadControlPlane();
+                break;
             }
         }
         return work;
@@ -957,7 +971,9 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             for (var it = workers.iterator(); it.hasNext();) {
                 var worker = it.next();
                 try {
-                    work += worker.progressDuringStop();
+                    executingGuest = worker;
+                    try { work += worker.progressDuringStop(); }
+                    finally { executingGuest = null; }
                 } catch (VirtualMachineError fatal) {
                     throw fatal;
                 } catch (Throwable failed) {
@@ -1066,6 +1082,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
 
     @Override
     public void onClose() {
+        if (executingGuest != null) throw new IllegalStateException("close inside guest callback");
         closed = true;                                                    // no work is taken after this
         try {
             try {
@@ -1862,8 +1879,10 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         // the group's own bookkeeping first, so a failing source cannot leak the reader: a reader not yet added to the
         // composite is simply never added; one already in it is taken out
         if (!queueReadersToAdd.remove(reader)) {
-            queueReadersToRemove.add(reader);
+            var guarded = guardedReaders.remove(reader);
+            queueReadersToRemove.add(guarded == null ? reader : guarded);
         } else {
+            guardedReaders.remove(reader);
             // Never added to the composite, so no later composite removal will close it and release its backlog.
             reader.onClose();
         }
@@ -2007,10 +2026,36 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
         this.isolateStartFailuresAtBoot = isolateStartFailuresAtBoot;
     }
 
+    // Agrona accepts an addition before it calls onStart. Only a reader needed by a
+    // joining guest needs a start observer. Keep the original reader for subscriptions.
+    private org.agrona.concurrent.Agent observeStart(EventQueueToEventProcessor reader) {
+        for (Guest guest : coHostsRunning) {
+            if (guest.initialReaders == null || !guest.initialReaders.contains(reader)) continue;
+            return guardedReaders.computeIfAbsent(reader, key -> new org.agrona.concurrent.Agent() {
+                public String roleName() { return key.roleName(); }
+                public int doWork() throws Exception { return key.doWork(); }
+                public void onClose() { key.onClose(); }
+                public void onStart() {
+                    try {
+                        key.onStart();
+                    } catch (RuntimeException | Error failed) {
+                        for (Guest joining : coHostsRunning) {
+                            if (joining.initialReaders != null && joining.initialReaders.contains(key)) {
+                                joining.readerFailure = failed;
+                            }
+                        }
+                        throw failed;
+                    }
+                }
+            });
+        }
+        return reader;
+    }
+
     /** Readers joining and leaving the composite: one of each per duty cycle, as the composite takes them. */
     private void checkQueueReaders() {
         if (!queueReadersToAdd.isEmpty()) {
-            if (status() == Status.ACTIVE && tryAdd(queueReadersToAdd.get(0))) {
+            if (status() == Status.ACTIVE && tryAdd(observeStart(queueReadersToAdd.getFirst()))) {
                 queueReadersToAdd.remove(0);
             }
         }

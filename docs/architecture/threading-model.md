@@ -74,11 +74,21 @@ idempotent. Moving a registered group to another thread is unsupported.
 Each registration queues its own startup action. A dedicated group runs ordinary
 delegates through Agrona. Adding the first strict source installs a mixed duty cycle
 that keeps the existing Agrona delegates and runs strict sources on that same
-thread. Shared groups run their own activation and completion sequence. Shutdown
+thread. Managed delegates complete startup on that owner before the server
+publishes them for injection. A managed worker cannot depend on a later sibling
+during startup. The group waits for the server signal before dispatching managed
+work. In-memory cache replay waits for subscriptions. A failed managed feed that
+has bound a publisher reserves that name until restart. After boot, add a strict
+source only to a running dedicated group or a configured co-host.
+An immediate host mailbox refusal discards pre-staged items before returning
+the source for retry. Further offers are refused until the next managed
+registration, which starts with empty staging. Shutdown
 installs the removal sequence on the owner. The processor changes its guest
 callback only when the active set changes. Each new group waits for the local
 queue readers pending at its first turn to start or be cancelled. Existing groups
-keep running, and later subscriptions do not extend that wait. A failed health
+keep running, and later subscriptions do not extend that wait. A failed initial
+reader start ends the waiting guest. This barrier covers local reader identities
+only. It does not guarantee a remote subscriber or a later replacement. A failed health
 gauge update after activation is logged and leaves the running worker registered.
 
 A shared thread still dispatches through the normal event queue. Keep turns finite; never
@@ -111,8 +121,9 @@ before any pooled reset callback runs.
 Ordinary workers still use Agrona's dynamic composite and its error handler.
 They retain the existing lifecycle limitations. A delegate that never starts may
 never receive `onClose`. A sibling can retain an injected service whose delegate
-failed to start. Mixed groups require the owner to confirm source removal.
-If the five-second cap expires, retry shutdown after the owner returns. Removing an
+failed to start. An ordinary mixed group warns and continues after the five-second
+removal cap. Its stop can overlap a callback. A shared owner or a group with a
+strict feed requires confirmed removal. Retry after the owner returns. Removing an
 ordinary feed explicitly can lead to another stop at shutdown. Do not rely on
 feed-name reuse to reset pending publications, cached data or acknowledgements.
 

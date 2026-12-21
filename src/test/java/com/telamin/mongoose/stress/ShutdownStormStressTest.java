@@ -95,6 +95,7 @@ class ShutdownStormStressTest {
 
         @Override
         public void onEvent(Object event) {
+            if (event instanceof Buffer buffer) buffer.observe();
             int count = received.incrementAndGet();
             if (throwHandler && count % 1000 == 0) throw new IllegalStateException("STORM handler");
         }
@@ -195,6 +196,22 @@ class ShutdownStormStressTest {
                 + " services=" + r.servicesLeftRunning().size() + (r.blockedStartup() == null ? "" : " blocked"));
     }
 
+    private static final class Buffer extends com.telamin.mongoose.service.pool.impl.BasePoolAware {
+        final byte[] data = new byte[64];
+        final AtomicInteger readers = new AtomicInteger();
+        final AtomicInteger errors;
+        Buffer(AtomicInteger errors) { this.errors = errors; }
+        void observe() {
+            readers.incrementAndGet();
+            try {
+                if (!leased.get() || getPoolTracker().currentRefCount() <= 0 || data[0] != data[63]) {
+                    errors.incrementAndGet();
+                }
+            } finally { readers.decrementAndGet(); }
+        }
+        final java.util.concurrent.atomic.AtomicBoolean leased = new java.util.concurrent.atomic.AtomicBoolean();
+    }
+
     private Cycle cycle(int index, Random random) throws Exception {
         List<String> failures = new ArrayList<>();
         long timeout = 300 + random.nextInt(500);
@@ -239,10 +256,35 @@ class ShutdownStormStressTest {
             server.registerService(new Service<>(ordinary, Lifecycle.class, "storm-ordinary-service"));
 
             // load: a feed publishing and an admin thread adding and stopping processors, on through the stop
+            boolean pooled = StressSupport.COHOST && Boolean.getBoolean("mongoose.stress.pooled");
+            var created = new AtomicInteger();
+            var resets = new AtomicInteger();
+            var ownershipErrors = new AtomicInteger();
+            var acquired = new AtomicInteger();
+            var refused = new AtomicInteger();
+            var pool = pooled ? com.telamin.mongoose.service.pool.impl.Pools.SHARED.getOrCreate(Buffer.class,
+                    () -> { created.incrementAndGet(); return new Buffer(ownershipErrors); },
+                    item -> {
+                        if (!item.leased.compareAndSet(true, false) || item.readers.get() != 0) ownershipErrors.incrementAndGet();
+                        resets.incrementAndGet();
+                    }, 65536, 1) : null;
             Thread feeder = new Thread(() -> {
                 long seq = 0;
                 while (loading.get()) {
-                    if (!StagedInput.of(feed).tryOffer("tick-" + seq)) break; // fenced, no reference transferred
+                    if (pool == null) {
+                        if (!StagedInput.of(feed).tryOffer("tick-" + seq)) break;
+                    } else {
+                        Buffer item = pool.tryAcquire();
+                        if (item == null) { java.util.concurrent.locks.LockSupport.parkNanos(1000); continue; }
+                        acquired.incrementAndGet();
+                        if (!item.leased.compareAndSet(false, true)) ownershipErrors.incrementAndGet();
+                        item.data[0] = item.data[63] = (byte) seq;
+                        if (!StagedInput.of(feed).tryOffer(item)) {
+                            refused.incrementAndGet();
+                            item.getPoolTracker().releaseReference();
+                            break;
+                        }
+                    }
                     seq++;
                     if (seq % 64 == 0) Thread.onSpinWait();
                     if (seq % 4096 == 0) ChaosWorkload.sleep(1);
@@ -356,6 +398,17 @@ class ShutdownStormStressTest {
                     failures.add("cycle " + index + ": racing shutdown exceeded its deadline: " + raceMillis.get());
             }
             feeder.join(5_000);
+            if (feeder.isAlive()) failures.add("cycle " + index + ": feeder stuck");
+            if (pool != null) {
+                String counts = "pool " + index + " acquired=" + acquired + " refused=" + refused
+                        + " resets=" + resets + " created=" + created + " available=" + pool.availableCount()
+                        + " ownershipErrors=" + ownershipErrors;
+                System.out.println(counts);
+                if (acquired.get() == 0 || acquired.get() != resets.get() || created.get() != pool.availableCount()
+                        || acquired.get() != StagedInput.of(feed).accepted() + refused.get() || ownershipErrors.get() != 0) {
+                    failures.add(counts);
+                }
+            }
             if (StressSupport.COHOST) {
                 System.out.println("staging " + index + ": " + feed.counts());
                 if (StagedInput.of(feed).cutoff() < 0 || StagedInput.of(feed).published() + StagedInput.of(feed).discarded() != StagedInput.of(feed).accepted()
@@ -410,6 +463,9 @@ class ShutdownStormStressTest {
                     }
                 }
             } finally {
+                if (StressSupport.COHOST && Boolean.getBoolean("mongoose.stress.pooled")) {
+                    com.telamin.mongoose.service.pool.impl.Pools.SHARED.remove(Buffer.class);
+                }
                 if (interrupted) Thread.currentThread().interrupt();
             }
         }

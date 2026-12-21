@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static com.telamin.mongoose.dutycycle.TestOwner.ACCESS;
 import static org.junit.jupiter.api.Assertions.*;
 import java.util.stream.Collectors;
 
@@ -24,7 +25,7 @@ class InMemoryEventSourceTest {
         var flow = new com.telamin.mongoose.dispatch.EventFlowManager();
         var source = new InMemoryEventSource<>();
         var publisher = flow.registerEventSource("shared", source);
-        flow.bindSharedOwner(source);
+        flow.bindSharedOwner(ACCESS, source);
         assertThrows(IllegalStateException.class,
                 () -> flow.registerEventSource("shared", new InMemoryEventSource<>()));
         assertSame(publisher, flow.registerEventSource("shared", source));
@@ -39,7 +40,7 @@ class InMemoryEventSourceTest {
         var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
         source.setOutput(output);
         output.addTargetQueue(queue, "out");
-        StagedInput.of(source).bindSharedOwner(Thread.currentThread());
+        StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
         source.start();
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
@@ -64,8 +65,8 @@ class InMemoryEventSourceTest {
             var source = new InMemoryEventSource<Integer>();
             source.setName(name);
             var publisher = flow.registerEventSource(name, source);
-            flow.bindSharedOwner(source);
-            StagedInput.of(source).bindSharedOwner(Thread.currentThread());
+            flow.bindSharedOwner(ACCESS, source);
+            StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
             source.setOutput(publisher);
             publisher.addTargetQueue(queue, "shared");
             source.start();
@@ -91,7 +92,7 @@ class InMemoryEventSourceTest {
         source.startComplete();
         for (int i = 0; i < 129; i++) source.offer(i);
 
-        StagedInput.of(source).bindSharedOwner(Thread.currentThread());
+        StagedInput.of(source).bindSharedOwner(ACCESS, Thread.currentThread());
         // One shared thread: no reader can drain the queue until the feed yields.
         int received = 0;
         com.telamin.mongoose.control.AgentThreads.enter(this);

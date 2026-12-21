@@ -29,6 +29,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import static com.telamin.mongoose.dutycycle.TestOwner.ACCESS;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** ThreadConfig.coHostProcessorGroup: a service agent group driven on a processor group's own thread. */
@@ -348,6 +349,8 @@ class CoHostedServiceGroupTest {
                 await(() -> !feed.workThreads.isEmpty(), "runtime source active");
                 assertEquals(Set.of(owner), feed.workThreads);
             }
+            assertThrows(IllegalStateException.class, () -> server.removeService("strict"));
+            assertEquals(0, strict.stops.get());
             ordinary.offer("after activation");
             strict.offer("strict input");
             late.offer("late input");
@@ -556,12 +559,24 @@ class CoHostedServiceGroupTest {
             source.setName("web");
             var service = EventFeedConfig.builder().instance(source).name("web").broadcast(true)
                     .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            class Buffer extends com.telamin.mongoose.service.pool.impl.BasePoolAware {}
+            var resets = new java.util.concurrent.atomic.AtomicInteger();
+            var pools = com.telamin.mongoose.service.pool.impl.Pools.SHARED;
+            var pool = pools.getOrCreate(Buffer.class, Buffer::new, b -> resets.incrementAndGet(), 4, 1);
+            for (int i = 0; i < 3; i++) source.offer(pool.acquire());
             if (competing) verifyCompetingRefusal(server, service);
             else assertThrows(IllegalStateException.class, () -> server.registerWorkerService(service));
+            assertEquals(3, resets.get());
+            assertEquals(3, pool.availableCount());
+            assertEquals(3, StagedInput.of(source).discarded());
+            assertFalse(StagedInput.of(source).tryOffer("late"));
+            pools.remove(Buffer.class);
             release.countDown();
             assertTrue(drained.await(5, java.util.concurrent.TimeUnit.SECONDS));
             server.registerWorkerService(service);
             await(() -> !source.workThreads.isEmpty(), "retry activated");
+            assertTrue(StagedInput.of(source).tryOffer("retry"));
+            await(() -> StagedInput.of(source).published() == 1, "retried feed publishes");
         } finally {
             release.countDown();
             server.shutdown();
@@ -1134,7 +1149,7 @@ class CoHostedServiceGroupTest {
         feed.setName("web");
         group.registerServer(EventFeedConfig.builder().name("web").instance(feed)
                 .agent("sources", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
-        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(ACCESS, Thread.currentThread());
         feed.initPublisher();
         feed.start();
         feed.startComplete();
@@ -1387,5 +1402,145 @@ class CoHostedServiceGroupTest {
         long end = System.nanoTime() + 5_000_000_000L;
         while (System.nanoTime() < end && !condition.getAsBoolean()) Thread.sleep(5);
         assertTrue(condition.getAsBoolean(), "timed out waiting for: " + what);
+    }
+
+    @Test
+    void startupCacheReplaysAfterSubscriptions() throws Exception {
+        var source = new RecordingSource() {
+            public void onStart() { publishNow("cached-at-start"); }
+        };
+        source.setCacheEventLog(true);
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        try {
+            source.offer("after-start");
+            await(() -> EVENTS.contains("after-start"), "live item");
+            assertEquals(List.of("cached-at-start", "after-start"), EVENTS);
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+    }
+
+    @Test
+    void brokenDownGaugeCannotKeepATerminatedGuestRegistered() throws Exception {
+        var source = new RecordingSource();
+        var server = boot(source, new InMemoryEventSource<>(), "pg");
+        var armed = new java.util.concurrent.atomic.AtomicBoolean();
+        var threw = new java.util.concurrent.atomic.AtomicBoolean();
+        try {
+            String name = com.telamin.mongoose.service.counters.MongooseCountersService.SERVICE_NAME;
+            var base = server.registeredServices().get(name).instance();
+            var type = com.telamin.mongoose.service.counters.MongooseCountersService.class;
+            var proxy = type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),
+                    new Class<?>[]{type}, (p, m, args) -> {
+                        if (armed.get() && m.getName().equals("isOperational") && threw.compareAndSet(false, true)) {
+                            throw new IllegalStateException("down gauge unavailable");
+                        }
+                        return m.invoke(base, args);
+                    }));
+            server.removeService(name);
+            server.registerService(new com.telamin.fluxtion.runtime.service.Service<>(proxy, type, name));
+            armed.set(true);
+            source.throwNext = new AgentTerminationException("end");
+            await(() -> source.closed, "owner closed");
+            assertTrue(threw.get());
+            assertFalse(server.registeredServices().containsKey("web"));
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, source.stops.get());
+    }
+
+    @Test
+    void strictRegistrationRequiresAnExistingRunnerAfterBoot() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> {});
+        try {
+            var source = new AnsweringSource();
+            source.setName("late");
+            var service = EventFeedConfig.builder().instance(source).name("late")
+                    .agent("missing", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(service));
+            assertFalse(server.registeredServices().containsKey("late"));
+        } finally { assertTrue(server.shutdown().complete()); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void replacementDoesNotOrphanFailedAgentLifecycle(boolean duringConnection) throws Exception {
+        var owner = new RecordingSource();
+        var failed = new RecordingSource() {
+            public void setEventFlowManager(com.telamin.mongoose.dispatch.EventFlowManager flow, String name) {
+                super.setEventFlowManager(flow, name);
+                if (duringConnection) throw new IllegalStateException("failed connection");
+            }
+            final java.util.concurrent.atomic.AtomicInteger teardowns = new java.util.concurrent.atomic.AtomicInteger();
+            public void onStart() { throw new IllegalArgumentException("failed after publisher binding"); }
+            public void tearDown() { teardowns.incrementAndGet(); }
+        };
+        failed.setName("failed");
+        var server = boot(owner, new InMemoryEventSource<>(), "pg");
+        try {
+            server.registerWorkerService(EventFeedConfig.builder().instance(failed).name("failed")
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent());
+            await(() -> failed.closed, "failed delegate closed");
+            assertFalse(server.registeredServices().containsKey("failed"));
+            var fresh = new RecordingSource();
+            fresh.setName("failed");
+            var replacement = EventFeedConfig.builder().instance(fresh).name("failed")
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(replacement));
+            assertThrows(IllegalStateException.class, () -> server.registerEventSource("failed", fresh));
+            assertThrows(IllegalStateException.class, () -> server.registerEventSource("alias", failed));
+            var alias = EventFeedConfig.builder().instance(failed).name("alias")
+                    .agent("web-agent", new SleepingMillisIdleStrategy(1)).build().toServiceAgent();
+            assertThrows(IllegalStateException.class, () -> server.registerWorkerService(alias));
+            assertFalse(server.registeredServices().containsKey("failed"));
+            assertTrue(fresh.workThreads.isEmpty());
+        } finally {
+            assertTrue(server.shutdown().complete());
+        }
+        assertEquals(1, failed.stops.get());
+        assertEquals(1, failed.teardowns.get());
+    }
+
+    @Test
+    void failedFirstStrictRegistrationDoesNotBreakDedicatedShutdown() throws Exception {
+        var idle = new SleepingMillisIdleStrategy(1);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var ordinary = new RecordingSource() {
+            public int doWork() throws Exception {
+                int work = super.doWork();
+                if (work > 0) {
+                    entered.countDown();
+                    release.await();
+                }
+                return work;
+            }
+            public void stop() { super.stop(); release.countDown(); }
+        };
+        ordinary.setName("live");
+        var config = MongooseServerConfig.builder()
+                .addEventFeed(EventFeedConfig.builder().instance(ordinary).name("live").agent("mixed", idle).build())
+                .build();
+        config.addWorkerService(new Worker(), org.agrona.concurrent.Agent.class, "worker", "mixed", idle);
+        var server = MongooseServer.bootServer(config, r -> {});
+        var strict = new AnsweringSource() {
+            public void onStart() { throw new IllegalArgumentException("after binding"); }
+        };
+        strict.setName("failed");
+        try {
+            await(() -> !ordinary.workThreads.isEmpty(), "ordinary reader ready");
+            server.registerWorkerService(EventFeedConfig.builder().instance(strict).name("failed")
+                    .agent("mixed", idle).build().toServiceAgent());
+            await(() -> strict.closed, "failed delegate closed");
+            ordinary.offer("progress");
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(server.shutdown().complete());
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+        assertEquals(1, ordinary.stops.get());
+        assertEquals(1, strict.stops.get());
     }
 }

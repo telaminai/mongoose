@@ -16,6 +16,7 @@ import com.telamin.mongoose.connector.memory.StagedInput;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.telamin.mongoose.dutycycle.TestOwner.ACCESS;
 import static org.junit.jupiter.api.Assertions.*;
 
 class StagedInputDiscardTest {
@@ -27,7 +28,7 @@ class StagedInputDiscardTest {
     @Test
     void discardReleasesOneReferencePerAcceptedInputEvenOnRetry() {
         var feed = new InMemoryEventSource<Object>();
-        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(ACCESS, Thread.currentThread());
         var resets = new AtomicInteger();
         var late = new AtomicInteger();
         var pool = new ObjectPoolManager<>(Item::new, item -> {
@@ -40,15 +41,15 @@ class StagedInputDiscardTest {
         first.tracker.acquireReference(); // a different holder must survive discard
         feed.offer(first);
         assertTrue(StagedInput.of(feed).tryOffer(new NamedFeedEventImpl<>("wrapped").data(second)));
-        StagedInput.of(feed).fenceInput();
+        StagedInput.of(feed).fenceForDrain(ACCESS, Long.MAX_VALUE);
         assertFalse(StagedInput.of(feed).tryOffer(refused));
         assertThrows(IllegalStateException.class, () -> feed.offer(refused));
-        StagedInput.of(feed).discardStaged(1);
+        StagedInput.of(feed).discardStaged(ACCESS, 1);
         assertFalse(StagedInput.of(feed).empty());
         assertEquals(1, first.tracker.currentRefCount());
-        StagedInput.of(feed).fenceInput();
-        StagedInput.of(feed).discardStaged(8);
-        StagedInput.of(feed).discardStaged(8);
+        StagedInput.of(feed).fenceForDrain(ACCESS, Long.MAX_VALUE);
+        StagedInput.of(feed).discardStaged(ACCESS, 8);
+        StagedInput.of(feed).discardStaged(ACCESS, 8);
         assertTrue(StagedInput.of(feed).empty());
         assertEquals(2, StagedInput.of(feed).discarded());
         assertEquals(0, StagedInput.of(feed).releaseFailures());
@@ -71,8 +72,8 @@ class StagedInputDiscardTest {
         }, 2, 1);
         feed.offer(pool.acquire());
         feed.offer(pool.acquire());
-        StagedInput.of(feed).fenceInput();
-        StagedInput.of(feed).discardStaged(2);
+        StagedInput.of(feed).fenceForDrain(ACCESS, Long.MAX_VALUE);
+        StagedInput.of(feed).discardStaged(ACCESS, 2);
         assertEquals(2, StagedInput.of(feed).discarded());
         assertEquals(0, StagedInput.of(feed).published());
         assertEquals(2, pool.availableCount());
@@ -129,7 +130,7 @@ class StagedInputDiscardTest {
     @Test
     void failureDoesNotReplayCleanupOrSkipTheNextInput() {
         var feed = new InMemoryEventSource<Object>();
-        StagedInput.of(feed).bindSharedOwner(Thread.currentThread());
+        StagedInput.of(feed).bindSharedOwner(ACCESS, Thread.currentThread());
         var attempts = new AtomicInteger();
         var pool = new ObjectPoolManager<>(Item::new, ignored -> {}, 1, 1);
         feed.offer((PoolAware) () -> {
@@ -137,9 +138,9 @@ class StagedInputDiscardTest {
             throw new IllegalStateException("tracker unavailable");
         });
         feed.offer(pool.acquire());
-        StagedInput.of(feed).fenceInput();
-        StagedInput.of(feed).discardStaged(10);
-        StagedInput.of(feed).discardStaged(10);
+        StagedInput.of(feed).fenceForDrain(ACCESS, Long.MAX_VALUE);
+        StagedInput.of(feed).discardStaged(ACCESS, 10);
+        StagedInput.of(feed).discardStaged(ACCESS, 10);
         assertEquals(1, attempts.get());
         assertEquals(1, StagedInput.of(feed).releaseFailures());
         assertEquals(2, StagedInput.of(feed).discarded());

@@ -117,7 +117,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         // Preserve Agrona's two mailboxes. Never wait under the group lock.
         offerBounded(toStartList, () -> {
             toAddList.add(service);
-            prepare(service);
+            prepare(service, false);
         }, "service start");
         offerBounded(toCallStartupCompleteList, service, "service start-complete");
     }
@@ -130,6 +130,8 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         if (hostedAgents.stream().anyMatch(a -> a.exportedService().serviceName().equals(exported.serviceName()))) {
             throw new IllegalStateException("duplicate hosted service " + exported.serviceName());
         }
+        var input = exported.instance() instanceof InMemoryEventSource<?> memory ? StagedInput.of(memory) : null;
+        if (input != null) input.claim(ManagedAccess.OWNER);
         boolean firstStrict = managed == null;
         if (firstStrict) managed = new CoHostedServiceGroup(this);
         var delegates = managed;
@@ -137,6 +139,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         if (!toStartList.offer(() -> delegates.activate(service))) {
             hostedAgents.remove(service);
             if (firstStrict) managed = null;
+            if (input != null) input.allowRetry(ManagedAccess.OWNER);
             throw new IllegalStateException("service group " + roleName() + ": service start request refused: mailbox full");
         }
         if (exported.instance() instanceof InMemoryEventSource<?> memory) delegates.drain.track(exported.serviceName(), memory);
@@ -203,7 +206,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
     }
 
     /** Mark this group ended: its services read down at once. Idempotent. */
-    public void terminated() {
+    void terminated() {
         endedAbnormally = true;
         Runnable action = onTerminated;
         onTerminated = null;
@@ -266,10 +269,12 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
                 && hostedAgents.stream().allMatch(a -> a.exportedService().instance() instanceof EventSource<?>);
     }
 
-    /** True when a hosted service answers during the shutdown drain ({@link com.telamin.mongoose.service.DrainingEventSource}). */
+    /** Whether shutdown must use the managed removal protocol. */
     public boolean hostsDrainingSource() {
-        return hostedAgents.stream().anyMatch(a -> a.exportedService().instance() instanceof DrainingEventSource
-                || coHostedBy != null && a.exportedService().instance() instanceof InMemoryEventSource<?>);
+        // Retain the coordinator for diagnostics after a failed strict registration.
+        // Only a shared host, an actual strict source or an outstanding request needs its barrier.
+        return coHostedBy != null || removal != null || managed != null && hostedAgents.stream()
+                .anyMatch(a -> a.exportedService().instance() instanceof DrainingEventSource);
     }
 
     /** At most one outstanding shutdown command, retained across caller timeouts. */
@@ -346,7 +351,7 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
      */
     public boolean removeHostedAgents(java.util.function.Predicate<ServiceAgent<?>> which, long timeoutMillis)
             throws InterruptedException {
-        if (managed != null) throw new IllegalStateException("managed delegates require owner shutdown");
+        if (hostsDrainingSource()) throw new IllegalStateException("managed delegates require owner shutdown");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeoutMillis));
         for (ServiceAgent<?> serviceAgent : hostedAgents) {
             if (!which.test(serviceAgent)) {
@@ -403,6 +408,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         managed.drain.fenceTerminal();
     }
 
+    /** Initial control mailbox refusal. No owner has seen the group. */
+    public void refusedBeforeStart() {
+        if (!endedAbnormally || agentThread != null) throw new IllegalStateException("group not refused");
+        discardUnstartedStaging();
+        managed.drain.allowRetry();
+    }
+
     public void discardUnstartedStaging() {
         if (agentThread != null) throw new IllegalStateException("group started: " + roleName());
         fenceUnstartedStaging();
@@ -456,9 +468,10 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         return managed == null ? work : work + managed.doWork();
     }
 
-    void prepare(ServiceAgent<?> service) {
+    void prepare(ServiceAgent<?> service, boolean managedStart) {
         var exported = service.exportedService();
         exported.init();
+        var serviceRegistry = managedStart ? new ServiceRegistryNode() : this.serviceRegistry;
         serviceRegistry.init();
         serviceRegistry.nodeRegistered(exported.instance(), exported.serviceName());
         serviceRegistry.registerService(schedulerService);
@@ -466,11 +479,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         var injection = new java.util.ArrayList<>(mongooseServer.servicesRegistered());
         injection.add(schedulerService);
         ServiceInjector.inject(exported.instance(), injection);
-        mongooseServer.registerAgentService(exported);
+        if (managedStart) mongooseServer.connectManaged(ManagedAccess.OWNER, exported, coHostedBy != null);
+        else mongooseServer.registerAgentService(exported);
         Object instance = exported.instance();
+        if (managedStart && !startUpComplete && instance instanceof InMemoryEventSource<?> memory) {
+            StagedInput.of(memory).awaitSubscriptions(ManagedAccess.OWNER);
+        }
         if (coHostedBy != null) {
-            eventFlowManager.bindSharedOwner(instance);
-            if (instance instanceof InMemoryEventSource<?> memory) StagedInput.of(memory).bindSharedOwner(agentThread);
+            if (instance instanceof InMemoryEventSource<?> memory) StagedInput.of(memory).bindSharedOwner(ManagedAccess.OWNER, agentThread);
         }
         exported.start();
         if (startCancelled) throw new IllegalStateException("cancelled during start: " + roleName());
@@ -491,16 +507,15 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    void activated(ServiceAgent<?> service) {
-        var exported = service.exportedService();
-        try {
-            mongooseServer.agentServiceActivated(exported);
-        } catch (RuntimeException failed) {
-            log.log(java.util.logging.Level.WARNING, "could not update service health: " + exported.serviceName(), failed);
-        }
+    void reserve(ServiceAgent<?> service) {
+        mongooseServer.reserveManaged(ManagedAccess.OWNER, service.exportedService());
     }
 
-    void activationFailed(ServiceAgent<?> service, Throwable failed) {
+    void publish(ServiceAgent<?> service) {
+        mongooseServer.publishManaged(ManagedAccess.OWNER, service.exportedService());
+    }
+
+    void activationFailed(ServiceAgent<?> service, Throwable failed, boolean reserved) {
         var exported = service.exportedService();
         Object instance = exported.instance();
         if (!activated) {
@@ -508,13 +523,13 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
             managed.drain.fenceTerminal();
         }
         if (instance instanceof InMemoryEventSource<?> memory) {
-            StagedInput.of(memory).terminate();
-            StagedInput.of(memory).discardStaged(Integer.MAX_VALUE);
+            StagedInput.of(memory).terminate(ManagedAccess.OWNER);
+            StagedInput.of(memory).discardStaged(ManagedAccess.OWNER, Integer.MAX_VALUE);
         }
         boolean active = managed.contains(instance);
-        if (!active) closeDelegate(service);
+        if (reserved && !active) closeDelegate(service);
         try {
-            mongooseServer.agentServiceFailed(exported);
+            if (reserved) mongooseServer.cancelManaged(ManagedAccess.OWNER, exported);
         } catch (RuntimeException retirementFailure) {
             if (failed != retirementFailure) failed.addSuppressed(retirementFailure);
         } finally {

@@ -56,7 +56,7 @@ final class CoHostShutdownCoordinator {
     void request(long deadline) {
         publishUntil = deadline;
         for (var input : inputs) {
-            if (!input.staging.strict()) input.staging.fenceForDrain(deadline);
+            if (!input.staging.strict()) input.staging.fenceForDrain(ManagedAccess.OWNER, deadline);
         }
     }
 
@@ -82,13 +82,14 @@ final class CoHostShutdownCoordinator {
                      EventFlowManager flow, boolean firstTurn) {
         if (firstTurn) {
             for (var input : inputs) {
-                if (delegates.contains(input.source)) input.staging.fenceForDrain(publishUntil);
-                else input.staging.terminate();
+                if (delegates.contains(input.source)) input.staging.fenceForDrain(ManagedAccess.OWNER, publishUntil);
+                else input.staging.terminate(ManagedAccess.OWNER);
             }
         }
+        for (var input : inputs) input.staging.replayBeforeDrain(ManagedAccess.OWNER);
         if (System.nanoTime() - publishUntil >= 0) {
-            for (var input : inputs) if (!input.staging.strict()) input.staging.terminate();
-            for (var input : inputs) input.staging.discardStaged(8192);
+            for (var input : inputs) if (!input.staging.strict()) input.staging.terminate(ManagedAccess.OWNER);
+            for (var input : inputs) input.staging.discardStaged(ManagedAccess.OWNER, 8192);
         }
         if (!fenceSources()) return Progress.RETRY;
         for (var source : fenced) if (!source.inputDrained()) return Progress.PENDING;
@@ -103,11 +104,15 @@ final class CoHostShutdownCoordinator {
 
     void fenceTerminal() {
         // Fence every sibling before a pool reset can offer to any other input.
-        for (var input : inputs) input.staging.terminate();
+        for (var input : inputs) input.staging.terminate(ManagedAccess.OWNER);
+    }
+
+    void allowRetry() {
+        for (var input : inputs) input.staging.allowRetry(ManagedAccess.OWNER);
     }
 
     void discardRemaining() {
-        for (var input : inputs) input.staging.discardStaged(Integer.MAX_VALUE);
+        for (var input : inputs) input.staging.discardStaged(ManagedAccess.OWNER, Integer.MAX_VALUE);
     }
 
     void close(CoHostedServiceGroup delegates, boolean onOwner, boolean abnormal) {

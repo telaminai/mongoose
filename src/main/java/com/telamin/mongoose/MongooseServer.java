@@ -15,6 +15,7 @@ import com.telamin.mongoose.config.MongooseServerConfig;
 import com.telamin.mongoose.dispatch.EventFlowManager;
 import com.telamin.mongoose.dutycycle.ComposingEventProcessorAgent;
 import com.telamin.mongoose.dutycycle.ComposingServiceAgent;
+import com.telamin.mongoose.dutycycle.ManagedAccess;
 import com.telamin.mongoose.dutycycle.NamedEventProcessor;
 import com.telamin.mongoose.dutycycle.ProcessorRegistration;
 import com.telamin.mongoose.dutycycle.ServiceAgent;
@@ -145,6 +146,8 @@ public class MongooseServer implements MongooseServerController {
             com.telamin.mongoose.internal.NoOpAuditCaptureService.INSTANCE;
     /** Audit capture config — read for autoStart at processor registration. */
     private com.telamin.mongoose.config.AuditCaptureConfig auditCaptureConfig;
+    // Under serviceLock. Never visible to injection, processor joins or the global boot sweep.
+    private final Map<String, Service<?>> startingAgents = new java.util.HashMap<>();
     private final Set<Service<?>> registeredAgentServices = ConcurrentHashMap.newKeySet();
     /**
      * mongoose#60: processor names taken, per group, reserved atomically when {@link #addEventProcessor} is called (the
@@ -688,34 +691,44 @@ public class MongooseServer implements MongooseServerController {
      * @throws IllegalStateException if the server is stopping
      */
     public void registerService(Service<?>... services) {
-        for (Service<?> service : services) {
-            ServiceBroadcast sent;
-            java.util.concurrent.locks.Lock read = admitServiceChange();
-            if (read == null) {
-                throw new IllegalStateException("server is stopping: service '" + service.serviceName() + "' was not registered");
-            }
+        for (Service<?> service : services) publishService(service, false);
+    }
+
+    private void publishService(Service<?> service, boolean managed) {
+        ServiceBroadcast sent;
+        java.util.concurrent.locks.Lock read = admitServiceChange();
+        if (read == null) {
+            throw new IllegalStateException("server is stopping: service '" + service.serviceName() + "' was not registered");
+        }
+        try {
+            // design PR 4, as reviewed: the service lock covers only bookkeeping and non-blocking sends; injection
+            // and every other callback into user code runs outside it
+            serviceLock.lock();
             try {
-                // design PR 4, as reviewed: the service lock covers only bookkeeping and non-blocking sends; injection
-                // and every other callback into user code runs outside it
-                serviceLock.lock();
-                try {
+                if (managed) {
+                    String name = service.serviceName();
+                    if (startingAgents.get(name) != service) throw new IllegalStateException("lost reservation: " + name);
+                    startingAgents.remove(name);
+                    registeredAgentServices.add(service);
+                    registeredServices.put(name, service);
+                } else {
                     reserveServiceName(service);
-                } finally {
-                    serviceLock.unlock();
-                }
-                prepareService(service);
-                serviceLock.lock();     // registry state and broadcast publication in one order
-                try {
-                    // removed meanwhile: its deregistration was published, so publishing this would resurrect it
-                    sent = registeredServices.get(service.serviceName()) == service ? sendBroadcast(service, true) : new ServiceBroadcast(Map.of(), List.of());
-                } finally {
-                    serviceLock.unlock();
                 }
             } finally {
-                read.unlock();
+                serviceLock.unlock();
             }
-            awaitBroadcast(service, true, sent);   // never under a lock
+            prepareService(service, !managed);
+            serviceLock.lock();     // registry state and broadcast publication in one order
+            try {
+                // removed meanwhile: its deregistration was published, so publishing this would resurrect it
+                sent = registeredServices.get(service.serviceName()) == service ? sendBroadcast(service, true) : new ServiceBroadcast(Map.of(), List.of());
+            } finally {
+                serviceLock.unlock();
+            }
+        } finally {
+            read.unlock();
         }
+        awaitBroadcast(service, true, sent);   // never under a lock
     }
 
     /**
@@ -735,24 +748,28 @@ public class MongooseServer implements MongooseServerController {
 
     private void reserveServiceName(Service<?> service) {
         String serviceName = service.serviceName();
-        if (retirementStops.containsKey(service.instance())) {
+        if (service.instance() instanceof EventSource<?> && flowManager.conflictsWithManagedFeed(serviceName, service.instance(), false)) {
+            throw new IllegalStateException("managed feed remains bound until restart: " + serviceName);
+        }
+        if (retirementStops.containsKey(service.instance())
+                || startingAgents.values().stream().anyMatch(s -> s.instance() == service.instance())) {
             throw new com.telamin.mongoose.exception.ServiceRegistrationException(
                     "cannot register service instance while its retirement stop is running:" + serviceName);
         }
         log.info("registerService:" + service);
         // mongoose#60: reserve the name atomically, so of two concurrent registrations exactly one wins
-        if (registeredServices.putIfAbsent(serviceName, service) != null) {
+        if (startingAgents.containsKey(serviceName) || registeredServices.putIfAbsent(serviceName, service) != null) {
             throw new com.telamin.mongoose.exception.ServiceRegistrationException("cannot register service name is already assigned:" + serviceName);
         }
     }
 
     /** Inject and instrument a service whose name is reserved: user callbacks, so never under the service lock. */
-    private void prepareService(Service<?> service) {
+    private void prepareService(Service<?> service, boolean connect) {
         {
             String serviceName = service.serviceName();
             Object instance = service.instance();
             //TODO set service name if not an EventFlow service
-            if (instance instanceof EventFlowService) {
+            if (connect && instance instanceof EventFlowService) {
                 ((EventFlowService) instance).setEventFlowManager(flowManager, serviceName);
             }
             // Dependency injection: inject other registered services into this instance
@@ -768,7 +785,11 @@ public class MongooseServer implements MongooseServerController {
             // register the built-in "up" check. Guarded against bootstrap
             // order — counters + health get registered first, but this
             // method also runs for them; skip self-registration cycles.
-            ensureServiceCountersAndHealth(serviceName, instance);
+            try {
+                ensureServiceCountersAndHealth(serviceName, instance);
+            } catch (RuntimeException unavailable) {
+                log.log(java.util.logging.Level.WARNING, "service health unavailable: " + serviceName, unavailable);
+            }
             // Dynamic-service broadcast (sent by the caller, under the lock): notify every already-running processor
             // group so processor-internal nodes carrying @ServiceRegistered receive the new service via their own agent
             // thread. No-op for the boot path because no agents are running yet — those groups pick up
@@ -899,13 +920,15 @@ public class MongooseServer implements MongooseServerController {
                 if (expected != null && registeredServices.get(serviceName) != expected) return;
                 var current = registeredServices.get(serviceName);
                 if (expected == null && current != null && current.instance() instanceof EventSource<?>
-                        && coHostedServiceAgents.values().stream()
-                        .flatMap(group -> group.hostedServices().stream()).anyMatch(service -> service == current)) {
+                        && (current.instance() instanceof com.telamin.mongoose.service.DrainingEventSource
+                            && registeredAgentServices.contains(current) || coHostedServiceAgents.values().stream()
+                            .flatMap(group -> group.hostedServices().stream()).anyMatch(service -> service == current))) {
                     // Registry withdrawal alone cannot take a delegate out of its owner's duty cycle.
                     throw new IllegalStateException("cannot remove an agent-hosted feed while its group owns it: " + serviceName);
                 }
                 removed = registeredServices.remove(serviceName);
                 if (removed == null) return;
+                if (expected != null) registeredAgentServices.remove(removed);
                 long removalId = serviceRemovalIds.incrementAndGet();
                 ServiceRetirement owner = serviceRetirements.computeIfAbsent(removed.instance(),
                         instance -> new ServiceRetirement(removed));
@@ -1168,6 +1191,69 @@ public class MongooseServer implements MongooseServerController {
         }
     }
 
+    /** Reject aliases before invoking any managed lifecycle callback. Guarded by serviceLock. */
+    private void checkManagedIdentity(Service<?> service) {
+        Object instance = service.instance();
+        if (serviceRetirements.containsKey(instance) || retirementStops.containsKey(instance)
+                || registeredServices.values().stream().anyMatch(s -> s.instance() == instance)
+                || startingAgents.values().stream().anyMatch(s -> s.instance() == instance)
+                || instance instanceof EventSource<?> && flowManager.conflictsWithManagedFeed(service.serviceName(), instance, true)) {
+            throw new IllegalStateException("managed service or publisher already owned: " + service.serviceName());
+        }
+    }
+
+    public void reserveManaged(ManagedAccess access, Service<?> service) {
+        Objects.requireNonNull(access);
+        String name = service.serviceName();
+        serviceLock.lock();
+        try {
+            checkManagedIdentity(service);
+            if (registeredServices.containsKey(name) || startingAgents.putIfAbsent(name, service) != null) {
+                throw new IllegalStateException("service already registered: " + name);
+            }
+        } finally {
+            serviceLock.unlock();
+        }
+    }
+
+    public void connectManaged(ManagedAccess access, Service<?> service, boolean shared) {
+        Objects.requireNonNull(access);
+        if (service.instance() instanceof EventFlowService<?> source) {
+            try {
+                source.setEventFlowManager(flowManager, service.serviceName());
+            } finally {
+                // A custom connector can fail after installing its publisher.
+                if (shared) flowManager.bindSharedOwner(access, source);
+            }
+        }
+    }
+
+    /** The owner has completed every startup callback. Publish once, outside user callbacks. */
+    public void publishManaged(ManagedAccess access, Service<?> service) {
+        java.util.Objects.requireNonNull(access);
+        String name = service.serviceName();
+        publishService(service, true);
+        if (isStarted() && registeredServices.get(name) == service) flipServiceUp(name, 1);
+    }
+
+    public void cancelManaged(ManagedAccess access, Service<?> service) {
+        Objects.requireNonNull(access);
+        try {
+            // Bound feeds retain their publisher and final lifecycle owner until shutdown.
+            if (!flowManager.knowsEventSource(service.instance())) {
+                try { service.stop(); }
+                finally { service.tearDown(); }
+            }
+        } finally {
+            serviceLock.lock();
+            try {
+                startingAgents.remove(service.serviceName(), service);
+            } finally {
+                serviceLock.unlock();
+            }
+        }
+    }
+
     /**
      * Register services and mark them as agent-hosted for lifecycle management.
      * <p>
@@ -1176,14 +1262,6 @@ public class MongooseServer implements MongooseServerController {
      *
      * @param services services to register as agent-hosted
      */
-    public void agentServiceFailed(Service<?> service) {
-        removeService(service.serviceName(), service);
-    }
-
-    public void agentServiceActivated(Service<?> service) {
-        if (isStarted() && registeredServices.get(service.serviceName()) == service) flipServiceUp(service.serviceName(), 1);
-    }
-
     public void registerAgentService(Service<?>... services) {
         registerService(services);
         registeredAgentServices.addAll(Arrays.asList(services));
@@ -1219,9 +1297,21 @@ public class MongooseServer implements MongooseServerController {
     private void registerWorkerServiceAdmitted(ServiceAgent<?> service) {
         String agentGroup = service.agentGroup();
         String coHost = mongooseServerConfig == null ? null : mongooseServerConfig.coHostProcessorGroupFor(agentGroup);
+        if (coHost != null || service.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource) {
+            serviceLock.lock();
+            try { checkManagedIdentity(service.exportedService()); }
+            finally { serviceLock.unlock(); }
+        }
         if (coHost != null) {
             registerCoHostedWorkerService(service, coHost);
             return;
+        }
+        if (service.exportedService().instance() instanceof com.telamin.mongoose.service.DrainingEventSource) {
+            var dedicated = composingServiceAgents.get(agentGroup);
+            if (isStarted() && (dedicated == null || !lifecycleManager.isLaunched(dedicated.groupRunner())
+                    || dedicated.group().status() != DynamicCompositeAgent.Status.ACTIVE)) {
+                throw new IllegalStateException("strict source needs a running dedicated group: " + agentGroup);
+            }
         }
         IdleStrategy idleStrategy = mongooseServerConfig.lookupIdleStrategyWhenNull(service.idleStrategy(), service.agentGroup());
         log.info("registerWorkerService:" + service + " agentGroup:" + agentGroup + " idleStrategy:" + idleStrategy);
@@ -1687,7 +1777,11 @@ public class MongooseServer implements MongooseServerController {
                     String hosted = exported.serviceName();
                     if (registeredServices.get(hosted) != exported) continue;
                     flipServiceUp(hosted, 0);
-                    removeService(hosted, exported);
+                    try {
+                        removeService(hosted, exported);
+                    } catch (RuntimeException failure) {
+                        log.log(java.util.logging.Level.WARNING, "could not retire " + hosted, failure);
+                    }
                 }
             });
             return created;
@@ -1702,6 +1796,8 @@ public class MongooseServer implements MongooseServerController {
 
     private void attachGroup(String name, ComposingServiceAgent group, ServiceAgent<?> registration) {
         ComposingEventProcessorAgentRunner runner;
+        String refusal = null;
+        boolean releaseRefusal = false;
         synchronized (coHostLock) {
             if (coHostedServiceAgents.get(name) != group) {
                 if (registration != null) throw new IllegalStateException("stale group " + name);
@@ -1722,10 +1818,21 @@ public class MongooseServer implements MongooseServerController {
             var request = runner.group().coHost(group);
             var reply = request.reply().getNow(null);
             if (reply != null && !reply.applied()) {
-                if (isStarted()) coHostedServiceAgents.remove(name, group);
-                throw new IllegalStateException("co-host refused: " + name + ": " + reply.reason());
+                releaseRefusal = registration != null && isStarted()
+                        && reply.kind() == com.telamin.mongoose.control.event.FailureKind.REFUSED_DEADLINE;
+                if (!releaseRefusal) attachedCoHosts.put(name, request);
+                refusal = "co-host refused: " + name + ": " + reply.reason();
+            } else {
+                attachedCoHosts.put(name, request);
             }
-            attachedCoHosts.put(name, request);
+        }
+        if (refusal != null) {
+            // Never run pool reset callbacks under the attachment lock.
+            if (releaseRefusal) {
+                try { group.refusedBeforeStart(); }
+                finally { coHostedServiceAgents.remove(name, group); }
+            }
+            throw new IllegalStateException(refusal);
         }
         try {
             registerCoHostedGroupHealth(name, group, runner.group().roleName(), runner.groupRunner());
@@ -1823,6 +1930,13 @@ public class MongooseServer implements MongooseServerController {
 
         public boolean removeEventSources(long timeoutMillis) throws InterruptedException {
             if (!lifecycle.isLaunched(getGroupRunner())) return true;
+            if (!hasDrainingSource()) {
+                // Ordinary blocking readers may depend on stop() to release doWork().
+                if (!getGroup().removeHostedAgents(a -> a.exportedService().instance() instanceof EventSource<?>, timeoutMillis)) {
+                    log.warning("event sources in " + getGroup().roleName() + " still running, stopping them anyway");
+                }
+                return true;
+            }
             return getGroup().quiesceSources(timeoutMillis, () -> {
                 Thread thread = getGroupRunner().thread();
                 return thread != null && thread != AgentRunner.TOMBSTONE && thread.isAlive();
@@ -2284,6 +2398,14 @@ public class MongooseServer implements MongooseServerController {
      * of start/stopService regardless of the performance-monitoring flag.
      */
     private void flipServiceUp(String serviceName, long value) {
+        try {
+            updateServiceGauge(serviceName, value);
+        } catch (RuntimeException unavailable) {
+            log.log(java.util.logging.Level.WARNING, "service gauge unavailable: " + serviceName, unavailable);
+        }
+    }
+
+    private void updateServiceGauge(String serviceName, long value) {
         Service<?> countersSvc = registeredServices.get(
                 com.telamin.mongoose.service.counters.MongooseCountersService.SERVICE_NAME);
         if (countersSvc == null) return;

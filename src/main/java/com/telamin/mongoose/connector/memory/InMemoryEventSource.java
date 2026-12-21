@@ -85,6 +85,10 @@ public class InMemoryEventSource<T> extends AbstractAgentHostedEventSourceServic
 
     @Override
     public void startComplete() {
+        if (!staging.deferReplay(this::finishPublisherStartup)) finishPublisherStartup();
+    }
+
+    private void finishPublisherStartup() {
         startComplete.set(true);
         // Replay anything cached in the publisher and stop logging publishes; only then go live (see publishToQueue)
         output.startComplete();

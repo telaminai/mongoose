@@ -396,7 +396,8 @@ public final class LifecycleManager {
                 if (group.hostsOnlyEventSources()) {
                     feedOnly.put(name, group);
                 } else {
-                    if (group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
+                    if ((group.coHosted() || group.hasDrainingSource())
+                            && group.getGroup() instanceof com.telamin.mongoose.dutycycle.ComposingServiceAgent owner) {
                         owner.requestSourceRemoval(publishUntil);
                     }
                     pendingRemoval.put(name, group);
@@ -432,18 +433,15 @@ public final class LifecycleManager {
                 return com.telamin.mongoose.StopResult.incomplete("admission or source removal pending: " + unfenced,
                         java.util.List.copyOf(pending), servicesNotStopped(registeredServices));
             }
-            if (!managed || feedsRunning.isEmpty()) {
-                Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(
-                        managed ? flowManager::stopBeforeDrain : flowManager::stop, "mongoose-stop-event-sources"));
-                if (join(sources, feedDeadline)) {
-                    progress.helpers.remove("feeds:stop");
-                    if (feedsRunning.isEmpty()) progress.feedsStopped = true;
-                } else {
-                    feedsRunning.add("<event sources stopping>");
-                }
+            // Only ordinary feed-only runners can still be closing here. They may
+            // need stop() to wake their reader, even in a mixed deployment.
+            Thread sources = progress.helpers.computeIfAbsent("feeds:stop", k -> helper(
+                    managed ? flowManager::stopBeforeDrain : flowManager::stop, "mongoose-stop-event-sources"));
+            if (join(sources, feedDeadline)) {
+                progress.helpers.remove("feeds:stop");
+                if (feedsRunning.isEmpty()) progress.feedsStopped = true;
             } else {
-                flowManager.cancelBlockedPublishes();
-                progress.warnings.add("feed close pending during processor shutdown: delivery unconfirmed");
+                feedsRunning.add("<event sources stopping>");
             }
             if (!feedsRunning.isEmpty()) log.warning("feeds still stopping after their bound, carrying on: " + feedsRunning);
         }
@@ -488,9 +486,6 @@ public final class LifecycleManager {
         // group is still closing (review of PR 2, finding 9)
         log.info("stopping agent hosted services");
         running = closeAll("service agent", "service:", composingServiceAgents, deadline);
-        if (managed && !progress.feedsStopped && running.isEmpty()) {
-            progress.helpers.computeIfAbsent("feeds:stop", k -> helper(flowManager::stopBeforeDrain, "mongoose-stop-event-sources"));
-        }
         if (!progress.feedsStopped) {
             // re-join what was left of phase 2 with what is left of the whole deadline
             Thread sources = progress.helpers.get("feeds:stop");

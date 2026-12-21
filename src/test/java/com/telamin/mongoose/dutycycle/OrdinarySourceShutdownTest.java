@@ -22,6 +22,55 @@ class OrdinarySourceShutdownTest {
         public String roleName() { return "worker"; }
     }
 
+    static class Feed extends InMemoryEventSource<Object> {
+        final AtomicInteger stops = new AtomicInteger(), teardowns = new AtomicInteger();
+        @Override public void stop() { stops.incrementAndGet(); }
+        @Override public void tearDown() { teardowns.incrementAndGet(); }
+        void connect(org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object> queue) {
+            output.addTargetQueue(queue, "reader");
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Disabled("Inherited on develop: ordinary feed removal and flow shutdown both stop the original")
+    void removedOrdinaryFeedNameCanBeReused() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var original = new Feed();
+        var replacement = new Feed();
+        var queue = new org.agrona.concurrent.OneToOneConcurrentArrayQueue<Object>(4);
+        try {
+            server.registerEventSource("replaceable", original);
+            original.connect(queue);
+            original.start();
+            original.publishNow("original");
+            assertEquals("original", queue.poll());
+            server.removeService("replaceable");
+            server.registerEventSource("replaceable", replacement);
+            replacement.start();
+            replacement.publishNow("replacement");
+            assertEquals("replacement", queue.poll());
+        } finally {
+            assertTrue(server.shutdown().complete());
+            assertTrue(server.shutdown().complete());
+        }
+        for (var feed : java.util.List.of(original, replacement)) {
+            assertEquals(1, feed.stops.get());
+            assertEquals(1, feed.teardowns.get());
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Disabled("Inherited on develop: ordinary feed removal and flow shutdown both stop the original")
+    void removedFeedWithoutReplacementStopsOnlyOnce() {
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().build(), rec -> { });
+        var feed = new Feed();
+        server.registerEventSource("gone", feed);
+        server.removeService("gone");
+        assertTrue(server.shutdown().complete());
+        assertEquals(1, feed.stops.get());
+        assertEquals(1, feed.teardowns.get());
+    }
+
     public static class Dependency extends Worker { }
 
     public static class Dependent extends Worker {
@@ -137,6 +186,100 @@ class OrdinarySourceShutdownTest {
         assertEquals(1, stops.get());
     }
 
+    @Test
+    void ordinaryBlockingFeedNeedsStopToReleaseItsOwner() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var stops = new AtomicInteger();
+        var otherStops = new AtomicInteger();
+        var processed = new CountDownLatch(1);
+        var commits = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+        var handler = new com.telamin.fluxtion.runtime.node.ObjectEventHandlerNode() {
+            public void start() { getContext().subscribeToNamedFeed("other"); }
+            protected boolean handleEvent(Object event) {
+                if ("positioned".equals(event)) processed.countDown();
+                return true;
+            }
+        };
+        var live = new InMemoryEventSource<>() {
+            public int doWork() throws Exception { entered.countDown(); release.await(); return 0; }
+            public void stop() { stops.incrementAndGet(); release.countDown(); }
+        };
+        var other = new InMemoryEventSource<>() {
+            public void start() {
+                super.start();
+                output.acknowledgeWith(new com.telamin.mongoose.service.delivery.SourceCommitter<Object>() {
+                    Object last;
+                    public void acknowledged(long sequence, Object position) { last = position; }
+                    public void commit() { if (otherStops.get() == 1) commits.add(last); }
+                    public boolean commitsAfterStop() { return true; }
+                });
+            }
+            public void stop() { otherStops.incrementAndGet(); }
+            private boolean publishPosition() { return output.tryPublish("positioned", 42L); }
+        };
+        live.setName("live");
+        other.setName("other");
+        var idle = new SleepingMillisIdleStrategy(1);
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(9000)
+                .addProcessorGroup(com.telamin.mongoose.config.EventProcessorGroupConfig.builder().agentName("processor")
+                        .idleStrategy(idle).put("handler", new com.telamin.mongoose.config.EventProcessorConfig(handler)).build())
+                .addService(ServiceConfig.builder().service(new Worker()).name("worker").agent("a", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(live).name("live").broadcast(true).agent("a", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(other).name("other").broadcast(true).agent("b", idle).build())
+                .build(), r -> {});
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            assertTrue(other.publishPosition());
+            assertTrue(processed.await(3, TimeUnit.SECONDS));
+            assertTrue(commits.isEmpty());
+            assertTrue(server.shutdown().complete());
+            assertEquals(1, stops.get());
+            assertEquals(1, otherStops.get());
+            assertEquals(java.util.List.of(42L), commits);
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void unrelatedStrictGroupDoesNotSuppressOrdinaryFeedStop() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var ordinary = new Feed() {
+            public int doWork() {
+                entered.countDown();
+                while (release.getCount() > 0) {
+                    try { release.await(); }
+                    catch (InterruptedException ignored) { /* only stop releases this source */ }
+                }
+                return 0;
+            }
+            public void stop() { super.stop(); release.countDown(); }
+        };
+        class Strict extends Feed implements com.telamin.mongoose.service.DrainingEventSource {
+            public void stopAdmitting() {}
+        }
+        var strict = new Strict();
+        ordinary.setName("blocking");
+        strict.setName("strict");
+        var idle = new SleepingMillisIdleStrategy(1);
+        var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(9000)
+                .addEventFeed(EventFeedConfig.builder().instance(ordinary).name("blocking").agent("a", idle).build())
+                .addEventFeed(EventFeedConfig.builder().instance(strict).name("strict").agent("b", idle).build())
+                .build(), r -> {});
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            assertTrue(server.shutdown().complete());
+            assertEquals(1, ordinary.stops.get());
+            assertEquals(1, strict.stops.get());
+        } finally {
+            release.countDown();
+            server.shutdown();
+        }
+    }
+
     @Test void waitForWork() throws Exception { verifyBarrier(false); }
     @Test void waitForRemovalCallback() throws Exception { verifyBarrier(true); }
 
@@ -168,10 +311,17 @@ class OrdinarySourceShutdownTest {
             public void stop() { stops.incrementAndGet(); }
         };
         source.setName("live");
+        class Strict extends InMemoryEventSource<Object> implements com.telamin.mongoose.service.DrainingEventSource {
+            public void stopAdmitting() {}
+        }
+        var strict = new Strict();
+        strict.setName("strict");
         var other = new InMemoryEventSource<>();
         other.setName("other");
         var server = MongooseServer.bootServer(MongooseServerConfig.builder().shutdownTimeoutMillis(budget)
                 .addService(ServiceConfig.builder().service(new Worker()).name("worker")
+                        .agent("a", new SleepingMillisIdleStrategy(1)).build())
+                .addEventFeed(EventFeedConfig.builder().instance(strict).name("strict").broadcast(true)
                         .agent("a", new SleepingMillisIdleStrategy(1)).build())
                 .addEventFeed(EventFeedConfig.builder().instance(source).name("live").broadcast(true)
                         .agent("a", new SleepingMillisIdleStrategy(1)).build())

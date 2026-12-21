@@ -105,7 +105,15 @@ public final class ControlDriver {
      */
     private boolean controlWedged;
 
+    private final java.util.function.Predicate<ControlInput> unsafeReentry;
+
     public ControlDriver(String group, int capacity, EffectAdapter adapter, ControlAuditSink audit) {
+        this(group, capacity, adapter, audit, input -> false);
+    }
+
+    public ControlDriver(String group, int capacity, EffectAdapter adapter, ControlAuditSink audit,
+                         java.util.function.Predicate<ControlInput> unsafeReentry) {
+        this.unsafeReentry = unsafeReentry;
         this.group = group;
         this.audit = audit;
         this.mailbox = new ManyToOneConcurrentArrayQueue<>(capacity);
@@ -416,7 +424,12 @@ public final class ControlDriver {
             return;
         }
         claimed.put(request.requestId(), request);
-        dispatch(request.intent(), request);
+        var intent = request.intent();
+        if (unsafeReentry.test(intent)) {
+            complete(request, FailureKind.REFUSED_STATE, "cannot close a guest from its own callback");
+            return;
+        }
+        dispatch(intent, request);
     }
 
     private void dispatch(ControlInput input, ControlRequest request) {
@@ -562,6 +575,7 @@ public final class ControlDriver {
      * registry is swept.
      */
     public void close() {
+        if (unsafeReentry.test(new CloseIntent(-1))) throw new IllegalStateException("close inside guest callback");
         GroupState before = state.get();
         if (before == GroupState.CLOSED) return;
         // never overwrite DEAD (or CLOSED) set concurrently by the death path: kinds are derived from this state
