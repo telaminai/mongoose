@@ -1,10 +1,60 @@
 # Managed feed startup and shutdown qualification
 
-## Short run on 8d5842a
+## Candidate 25a6453
+
+The campaign tests engineering commit `25a64536c231d5edbc37d4fde0469f40c897b731` and
+`src` tree `594a0fb64975a3984f7d8f6e61bbce6cf94b9b71` against develop `b807df2`.
+The driver exports clean copies into a new directory and checks the commit, tree
+and merge base. Use a clone that includes both commits and this runbook.
+
+## Local checks
+
+Corretto 21.0.10 and offline Maven in isolated copies. The focused run passed
+144 tests with eight skipped. The opt-in lifecycle matrix passed 14 cases.
+The full default suite passed 1,488 tests with 20 skipped and no failures or errors.
+
+On 5faa3af the ordinary mixed source stopped before its agent closed. Both
+co-hosted and dedicated strict startup probes published zero of three accepted
+items. The final tests require the correct close order and all three deliveries,
+including completion of an additional keyed-only source. A separate latch probe
+covers shutdown inside the keyed source's completion callback.
+
+## Reproduction
+
+Use a dedicated host with Python 3, Java 21 and a populated Maven cache.
+Allow five hours plus preflight and teardown. Use a single filesystem for
+the working directory, temporary files and results. The driver stops the
+campaign if available space falls below 13 GiB to protect a 12 GiB reserve.
+
+```bash
+git fetch origin design/cohost-isolation develop
+git switch --detach origin/design/cohost-isolation
+python3 docs/reports/qualify-cohosting.py "$PWD/qualification-$(date +%s)"
+```
+
+| Phase | Required result |
+|---|---|
+| Ordinary differential | Same A1 test passes on develop and the candidate |
+| Lifecycle | Three passes of 14 cases including interrupted owners, full mailbox, both admission orders, pooled failure, strict reply timeout, failure isolation, file append across restart and stop during startup |
+| Pooled shutdown | Five fixed seeds, 20 cycles each, two deadlines above five seconds per seed. Report initial and retry completions separately |
+| Sustained delivery | One hour of sequenced pooled input. Require every item delivered in order and reset, with zero drops, discards or ownership errors |
+| Overload | Two hours each on ordinary and co-hosted groups using seed 20261221. Require complete audit, bounded shutdown, progress and no leaked threads |
+
+Each invocation has its own Maven log, command arguments and Surefire XML.
+Missing tests, skips, errors or failures fail the case. Preflight runs all cases
+before deciding whether to launch the long runs. Inspect each seed's output for
+acquisitions equal to resets, created equal to available, and accepted equal to
+publication attempts plus staging discards after quiescence. Target queue drops
+are per target. They do not measure delivered input. Inspect the soak samples for
+stalls, queue behaviour and heap growth alongside retained audit history.
+This is synthetic correctness qualification. It does not establish a production
+latency bound or qualify a network plugin.
+
+## Historical short run on 8d5842a
 
 Corretto 21.0.10 and offline Maven in isolated copies. Four of six targeted cases failed against 6b297b4 before the fixes. The co-hosted file lost its startup records, the dedicated strict feed delivered only the live event, and two mailbox refusal cases allowed ordinary reuse of a fenced source.
 
-The nine focused suites passed 117 tests. Two ordinary double-stop tests remain disabled for inherited behaviour. Both shutdown stress tests passed with the first seed below. All 20 cycles finished, 13 on retry. The largest first-attempt overrun was 16 ms.
+The nine focused suites passed 117 tests. Two ordinary double-stop tests remain disabled for inherited behaviour. Both shutdown stress tests passed with the seed 90672295489708. All 20 cycles finished, 13 on retry. The largest first-attempt overrun was 16 ms.
 
 | Counter | Total |
 |---|---:|
@@ -15,45 +65,3 @@ The nine focused suites passed 117 tests. Two ordinary double-stop tests remain 
 | Staging discards | 315,607 |
 | Target queue drops | 6,069,056 |
 | Ownership errors | 0 |
-
-## Proposed campaign on a separate machine
-
-Use a fresh Mongoose clone, Java 21 and a populated Maven cache. Keep at least 12 GiB free throughout, monitoring both checkout and temporary storage. Use an isolated host with synthetic traffic. Run the following in a Bash script from the clone root. Allow four hours plus preflight, 100 pooled cycles and teardown. The soak harness caps each invocation at two hours.
-
-```bash
-set -e
-git fetch origin design/cohost-isolation
-git switch --detach 8d5842a5840e01361268d6e17c2c6c2656e9cbe0
-test "$(git rev-parse HEAD:src)" = f4c048c298a79f94e6ec49a97cc0f29d29847d46
-out=$(mktemp -d "$PWD/qualification.XXXXXXXX")
-mvn -version > "$out/environment.txt"
-run_case() {
-  name=$1
-  shift
-  mkdir "$out/$name"
-  status_code=0
-  mvn -o -q -Dmaven.test.redirectTestOutputToFile=true "$@" test > "$out/$name/build.log" 2>&1 || status_code=$?
-  mv target/surefire-reports "$out/$name/"
-  test "$status_code" = 0
-}
-run_case preflight -Dmongoose.soak=false -Dmongoose.stress=false \
-  -Dtest=CachedStartupStatusReplacementTest,FileEventSourceReadStrategyTest,FeedDeliveryStopOrderTest,CoHostedServiceGroupTest,GuestDispatchTest,StagedInputDiscardTest,InMemoryEventSourceTest,CoHostRegressionTest,OrdinarySourceShutdownTest
-for seed in 90672295489708 90672295489709 90672295489710 90672295489711 90672295489712
-do
-  run_case "pool-$seed" -Dtest=ShutdownStormStressTest -Dmongoose.soak=false \
-    -Dmongoose.stress=true -Dmongoose.stress.cohost=true -Dmongoose.stress.pooled=true \
-    -Dmongoose.stress.shutdown.cycles=20 -Dmongoose.stress.seed="$seed"
-done
-for shared in false true
-do
-  run_case "overload-$shared" -Dtest=ControlPlaneSoakTest -Dmongoose.soak=true \
-    -Dmongoose.soak.seconds=7200 -Dmongoose.soak.seed=20261221 \
-    -Dmongoose.soak.overload=true -Dmongoose.stress.cohost="$shared"
-done
-```
-
-Inspect each archived Surefire XML and output file. Require the preflight counts above, two executed tests and 20 pooled cycles per seed, and one executed test in each soak. Reject missing evidence, unexpected skips, test failures, unresolved shutdown, leaked server threads, incomplete audit or ownership errors. Check every cycle after quiescence for equal acquisitions and resets, created and available objects, and accepted inputs equal to publication attempts plus staging discards. Track retries and deadline overruns separately. Target drops can occur after publication and depend on fan-out. These counts cannot establish delivery.
-
-Compare ordinary and co-hosted progress, queue drops, shutdown times, heap and GC under matching seeds. Record hardware, JVM flags and disk usage. Preserve the first failure and thread dump on a stall. Matching seeds do not guarantee matching schedules.
-
-The two soaks exercise control churn with in-memory messages. Only the shutdown storm uses pooled buffers. Continuous pooled traffic with strict draining, file replay and registration refusal under load needs a separate workload before claiming that coverage. No multi-hour runs or full-suite reruns are included in the short results.
