@@ -44,11 +44,12 @@ final class CoHostedServiceGroup {
             service.delegate().onStart();
             active.add(service);
             if (service.exportedService().instance() instanceof DrainingEventSource source) drain.started(source);
-            owner.activated(service);
         } catch (RuntimeException | Error failed) {
             owner.activationFailed(service, failed);
             throw failed;
         }
+        // The delegate is now scheduled. A gauge failure cannot roll back activation.
+        owner.activated(service);
     }
 
     private void completeStarts() {

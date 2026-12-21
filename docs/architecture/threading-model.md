@@ -76,7 +76,10 @@ delegates through Agrona. Adding the first strict source installs a mixed duty c
 that keeps the existing Agrona delegates and runs strict sources on that same
 thread. Shared groups run their own activation and completion sequence. Shutdown
 installs the removal sequence on the owner. The processor changes its guest
-callback only when the active set changes.
+callback only when the active set changes. Each new group waits for the local
+queue readers pending at its first turn to start or be cancelled. Existing groups
+keep running, and later subscriptions do not extend that wait. A failed health
+gauge update after activation is logged and leaves the running worker registered.
 
 A shared thread still dispatches through the normal event queue. Keep turns finite; never
 wait synchronously for the processor, another co-host or a reply that needs this thread.

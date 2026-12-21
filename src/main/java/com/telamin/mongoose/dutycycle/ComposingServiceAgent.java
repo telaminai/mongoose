@@ -491,7 +491,14 @@ public class ComposingServiceAgent extends DynamicCompositeAgent {
         }
     }
 
-    void activated(ServiceAgent<?> service) { mongooseServer.agentServiceActivated(service.exportedService()); }
+    void activated(ServiceAgent<?> service) {
+        var exported = service.exportedService();
+        try {
+            mongooseServer.agentServiceActivated(exported);
+        } catch (RuntimeException failed) {
+            log.log(java.util.logging.Level.WARNING, "could not update service health: " + exported.serviceName(), failed);
+        }
+    }
 
     void activationFailed(ServiceAgent<?> service, Throwable failed) {
         var exported = service.exportedService();
