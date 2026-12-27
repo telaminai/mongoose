@@ -29,8 +29,10 @@ Fixes feed subscriptions that change while the server runs (#113). Nothing else 
     delivered;
   - a feed registered later under a name the processor has already left still picks up that subscription.
 - Fluxtion runtime 1.1.6 fixes both. This release was tested with runtime 1.1.4, 1.1.5 and 1.1.6. To use 1.1.6 with
-  this release, declare `com.telamin.fluxtion:fluxtion-runtime:1.1.6` in your build. If you import `fluxtion-bom`, it
-  manages the runtime at 1.1.4, so put the 1.1.6 version in your own `dependencyManagement` or on the dependency.
+  this release, declare `com.telamin.fluxtion:fluxtion-runtime:1.1.6` in your build.
+- **If you import `fluxtion-bom` 1.0.85 through 1.0.93, do not override only the runtime version.** These BOMs
+  manage Mongoose at 1.1.2 and the runtime at 1.1.4. Set `com.telamin:mongoose` to **1.3.1** as well as
+  `com.telamin.fluxtion:fluxtion-runtime` to **1.1.6**, on the dependencies or in your own `dependencyManagement`.
 - **Do not use Fluxtion runtime 1.1.6 with Mongoose 1.3.0 or earlier.** With those versions, runtime 1.1.6 makes a
   processor that unsubscribes from one named feed lose all of its named feeds every time, not only the first time.
   Upgrade Mongoose to 1.3.1 first, or both together.
