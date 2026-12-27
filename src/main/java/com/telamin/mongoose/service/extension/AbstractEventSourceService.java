@@ -19,6 +19,9 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.java.Log;
 
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -86,6 +89,13 @@ public abstract class AbstractEventSourceService<T>
     /** Deliver feed status changes to subscribers (docs/design/feed-caught-up.md); off by default. */
     @Getter
     private boolean feedStatusEvents = false;
+    /**
+     * How many times this feed instance has subscribed each processor to {@link #subscriptionKey}: what
+     * {@link #unSubscribe(DataFlow, EventSubscription)} and {@link #removeAllSubscriptions(DataFlow)} may take back, so
+     * neither removes a subscription this instance did not make. Processors call in on their own threads. Weak keys: a
+     * processor that is never detached is not retained by the feed.
+     */
+    private final Map<DataFlow, Integer> subscriptionsByProcessor = Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * Construct an event source with default ON_EVENT callback type.
@@ -172,6 +182,7 @@ public abstract class AbstractEventSourceService<T>
         }
         SubscriptionManager subscriptionManager = current.getSubscriptionManager();
         subscriptionManager.subscribe(subscriptionKey);
+        subscriptionsByProcessor.merge(current, 1, Integer::sum);
     }
 
     @Override
@@ -200,14 +211,61 @@ public abstract class AbstractEventSourceService<T>
         }
     }
 
+    /**
+     * Takes back one subscription of {@code subscriber} to this feed, made by {@link #subscribe()}, when
+     * {@code eventSubscription} names this feed, as {@link #subscribe(DataFlow, EventSubscription)} acts only for this
+     * feed. A request naming another feed, or with no subscription of this instance left to take back, changes nothing.
+     */
     @Override
     public void unSubscribe(DataFlow subscriber, EventSubscription<?> eventSubscription) {
+        if (serviceName == null || !serviceName.equals(eventSubscription.filterString())) {
+            log.fine("ignoring unsubscribe request for " + eventSubscription + " from " + subscriber
+                    + " does not match service name:" + serviceName);
+            return;
+        }
+        if (release(subscriber, 1) == 0) {
+            log.fine("ignoring unsubscribe request for " + eventSubscription + " from " + subscriber
+                    + ": no subscription of service " + serviceName + " left to remove");
+            return;
+        }
+        log.info("unsubscribe request for " + eventSubscription + " from " + subscriber
+                + " matches service name:" + serviceName);
         subscriber.getSubscriptionManager().unSubscribe(subscriptionKey);
     }
 
+    /**
+     * Takes back every subscription of {@code subscriber} this feed instance made, and only those: the subscriber's
+     * other feeds, other subscribers, and subscriptions to this feed's key made otherwise, for example by a later
+     * instance registered under the same name, are left as they are. Calling it again changes nothing.
+     */
     @Override
     public void removeAllSubscriptions(DataFlow subscriber) {
-        //do nothing
+        int held = release(subscriber, Integer.MAX_VALUE);
+        if (held == 0) {
+            return;
+        }
+        log.info("removing " + held + " subscription(s) of service '" + serviceName + "' for " + subscriber);
+        SubscriptionManager subscriptionManager = subscriber.getSubscriptionManager();
+        for (int i = 0; i < held; i++) {
+            subscriptionManager.unSubscribe(subscriptionKey);
+        }
+    }
+
+    /** Removes up to {@code wanted} of the subscriber's recorded subscriptions; returns how many were removed. */
+    private int release(DataFlow subscriber, int wanted) {
+        synchronized (subscriptionsByProcessor) {
+            Integer held = subscriptionsByProcessor.get(subscriber);
+            if (held == null) {
+                return 0;
+            }
+            int taken = Math.min(held, wanted);
+            if (held == taken) {
+                subscriptionsByProcessor.remove(subscriber);
+            } else {
+                subscriptionsByProcessor.put(subscriber, held - taken);
+            }
+            return taken;
+        }
     }
 
     @Override
