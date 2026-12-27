@@ -263,6 +263,29 @@ class NamedFeedSubscriptionTest {
         assertEquals(List.of("new-2"), p2.take());
     }
 
+    /**
+     * The processor's subscription manager is told, late, that the old instance is deregistered, after a new instance
+     * took its name. The manager must ignore it: the name stays bound to the new instance and the processor stays
+     * attached to it. Mongoose itself delivers a deregistration only once, so this exercises the runtime contract
+     * Mongoose relies on now that removing a feed really detaches it.
+     */
+    @Test
+    void aLateDeregistrationOfAnOldFeedInstanceKeepsTheNewOne() throws Exception {
+        Feed old = addFeed("B");
+        as(p1, () -> p1.subscriptions.subscribeToNamedFeed("B"));
+        as(p2, () -> p2.subscriptions.subscribeToNamedFeed("B"));
+        removeFeed(old);
+        Feed replacement = addFeed("B");
+        publish(replacement, "new-1");
+        assertEquals(List.of("new-1"), p1.take());
+        assertEquals(List.of("new-1"), p2.take());
+
+        as(p1, () -> p1.subscriptions.deRegisterEventFeedService(old, "B"));
+        publish(replacement, "new-2");
+        assertEquals(List.of("new-2"), p1.take(), "a deregistration naming the old instance does not detach the new one");
+        assertEquals(List.of("new-2"), p2.take());
+    }
+
     @Test
     void removeAllSubscriptionsDetachesOnlyThatProcessorAndOnlyOnce() throws Exception {
         Feed a = addFeed("A");
