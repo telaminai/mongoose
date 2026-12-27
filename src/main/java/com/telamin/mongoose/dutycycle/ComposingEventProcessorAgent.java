@@ -2236,6 +2236,7 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
                 eventProcessor.registerService(serviceFor(eventProcessor, svc));
             } else {
                 eventProcessor.deRegisterService(serviceFor(eventProcessor, svc));
+                detachWithdrawnFeed(np, svc);
             }
             return new ServiceDelivery(true, null);
         } catch (VirtualMachineError fatal) {
@@ -2248,9 +2249,27 @@ public class ComposingEventProcessorAgent extends DynamicCompositeAgent
             }
             reportProcessorFailure(np.name(), (register ? "failed to register" : "failed to deregister")
                     + " service '" + svc.serviceName() + "'", t);
+            if (!register) detachWithdrawnFeed(np, svc);    // the withdrawal counts as done, so the feed is detached too
             return new ServiceDelivery(true, String.valueOf(t));
         } finally {
             com.telamin.mongoose.dispatch.ProcessorContext.removeCurrentProcessor();
+        }
+    }
+
+    /**
+     * A named feed withdrawn from a processor stops delivering to it (mongoose#113): the feed takes back the
+     * subscriptions it made for the processor. A Fluxtion runtime that detaches a deregistered feed itself has already
+     * done this, and the feed then has nothing left to take back; a runtime that does not would leave the processor
+     * reading the withdrawn feed. A failure is the feed's: reported, and the processor keeps running.
+     */
+    private void detachWithdrawnFeed(NamedEventProcessor np, Service<?> svc) {
+        if (!(svc.instance() instanceof com.telamin.fluxtion.runtime.input.NamedFeed<?> feed)) return;
+        try {
+            feed.removeAllSubscriptions(np.eventProcessor());
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable t) {
+            reportProcessorFailure(np.name(), "could not be detached from withdrawn feed '" + svc.serviceName() + "'", t);
         }
     }
 
