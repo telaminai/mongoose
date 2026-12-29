@@ -45,9 +45,9 @@ import java.util.function.Consumer;
  *
  * <pre>
  * generation time           : Not available
- * api version               : 1.1.3
- * analyser version          : 1.0.80
- * target generator version  : 1.0.80
+ * api version               : 1.2.0
+ * analyser version          : 1.1.0
+ * target generator version  : 1.1.0
  * </pre>
  *
  * Event classes supported:
@@ -88,6 +88,12 @@ public class RecoveryClientProcessor
   private boolean initCalled = false;
   private boolean processing = false;
   private boolean buffering = false;
+  //set while a failed call is closed: raised events are queued and discarded, the other entry points refuse
+  private boolean closing = false;
+  //the stop() calls nodes asked for in an event that have not run yet: each still runs, in turn, if the event fails
+  private int stopsAsked = 0;
+  //change report: whether anything changed in the most recent call, read by changedOnLastRun()
+  private boolean changedAcc = true;
   //M50/W1 - written by CallbackDispatcherImpl when it queues, cleared when it drains empty. Read on
   //the event path instead of walking processor->dispatcher->ArrayDeque to be told the queue is empty.
   //Measured saving on a 3-event-type graph: 0.098ns of a 5.61ns event on a JIT; nothing on native+PGO.
@@ -108,7 +114,7 @@ public class RecoveryClientProcessor
           new ProcessorDescriptor.Service[] {},
           new DescriptorSupport.Meta(
               null,
-              "1.0.80",
+              "1.1.0",
               "508ffe3cb1af34f5603d624be72b5d219ea9ab4f0a983084f7e398d45e9fc3d8",
               null));
 
@@ -153,6 +159,7 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Initialise
   public void init() {
     initCalled = true;
     auditEvent(Lifecycle.LifecycleEvent.Init);
@@ -163,15 +170,19 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Start
   public void start() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before start()");
     }
+    if (queuedInCycle("start", this::startQueued)) {
+      return;
+    }
+    beforeLifecycle("start");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.Start);
-
-      afterEvent();
+      startCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -182,15 +193,19 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.StartComplete
   public void startComplete() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before startComplete()");
     }
+    if (queuedInCycle("startComplete", this::startCompleteQueued)) {
+      return;
+    }
+    beforeLifecycle("startComplete");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.StartComplete);
-
-      afterEvent();
+      startCompleteCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -201,15 +216,20 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Stop
   public void stop() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before stop()");
     }
+    if (queuedInCycle("stop", this::stopQueued)) {
+      stopsAsked++;
+      return;
+    }
+    beforeLifecycle("stop");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.Stop);
-
-      afterEvent();
+      stopCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -220,7 +240,15 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.TearDown
   public void tearDown() {
+    if (queuedInCycle("tearDown", this::tearDownCall)) {
+      return;
+    }
+    tearDownCall();
+  }
+
+  private void tearDownCall() {
     initCalled = false;
     auditEvent(Lifecycle.LifecycleEvent.TearDown);
     serviceRegistry.tearDown();
@@ -229,6 +257,63 @@ public class RecoveryClientProcessor
     clock.tearDown();
     subscriptionManager.tearDown();
     afterEvent();
+  }
+
+  private void startCall() {
+    auditEvent(Lifecycle.LifecycleEvent.Start);
+
+    afterEvent();
+  }
+
+  /**
+   * start() as a node of this processor asked for it in an event, run in turn once that event is
+   * complete.
+   */
+  private void startQueued() {
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before start()");
+    }
+    changedAcc = true;
+    startCall();
+  }
+
+  private void startCompleteCall() {
+    auditEvent(Lifecycle.LifecycleEvent.StartComplete);
+
+    afterEvent();
+  }
+
+  /**
+   * startComplete() as a node of this processor asked for it in an event, run in turn once that
+   * event is complete.
+   */
+  private void startCompleteQueued() {
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before startComplete()");
+    }
+    changedAcc = true;
+    startCompleteCall();
+  }
+
+  private void stopCall() {
+    auditEvent(Lifecycle.LifecycleEvent.Stop);
+
+    afterEvent();
+  }
+
+  /**
+   * stop() as a node of this processor asked for it in an event, run in turn once that event is
+   * complete.
+   */
+  private void stopQueued() {
+    if (stopsAsked > 0) {
+      stopsAsked--;
+    }
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before stop()");
+    }
+    changedAcc = true;
+    stopCall();
   }
 
   @Override
@@ -248,13 +333,14 @@ public class RecoveryClientProcessor
   }
 
   private void processEvent(Object event) {
-    if (buffering) {
-      triggerCalculation();
-    }
     if (processing) {
       callbackDispatcher.queueReentrantEvent(event);
     } else {
+      if (buffering) {
+        triggerCalculation();
+      }
       processing = true;
+      changedAcc = false;
       try {
         onEventInternal(event);
         if (callbacksPending) {
@@ -338,7 +424,7 @@ public class RecoveryClientProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(handler, "handler", "onInput", "OnEventHandler", typedEvent);
-    handler.onInput(typedEvent);
+    changedAcc |= handler.onInput(typedEvent);
     afterEvent();
   }
   //EVENT DISPATCH - END
@@ -347,9 +433,10 @@ public class RecoveryClientProcessor
   @Override
   public void deRegisterService(com.telamin.fluxtion.runtime.service.Service<?> arg0) {
     beforeServiceCall(
-        "@Override\npublic void deRegisterService(com.telamin.fluxtion.runtime.service.Service<?> arg0)");
-    ExportFunctionAuditEvent typedEvent = functionAudit;
+        "ServiceListener.deRegisterService(Service)", "ServiceListener.deRegisterService(Service)");
     try {
+      auditEvent(functionAudit);
+      ExportFunctionAuditEvent typedEvent = functionAudit;
       auditInvocation(
           serviceRegistry, "serviceRegistry", "deRegisterService", "ExportService", typedEvent);
       serviceRegistry.deRegisterService(arg0);
@@ -365,9 +452,10 @@ public class RecoveryClientProcessor
   @Override
   public void registerService(com.telamin.fluxtion.runtime.service.Service<?> arg0) {
     beforeServiceCall(
-        "@Override\npublic void registerService(com.telamin.fluxtion.runtime.service.Service<?> arg0)");
-    ExportFunctionAuditEvent typedEvent = functionAudit;
+        "ServiceListener.registerService(Service)", "ServiceListener.registerService(Service)");
     try {
+      auditEvent(functionAudit);
+      ExportFunctionAuditEvent typedEvent = functionAudit;
       auditInvocation(
           serviceRegistry, "serviceRegistry", "registerService", "ExportService", typedEvent);
       serviceRegistry.registerService(arg0);
@@ -383,7 +471,17 @@ public class RecoveryClientProcessor
 
   //EVENT BUFFERING - START
   public void bufferEvent(Object event) {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? "bufferEvent" + " called from an @AfterFailedEvent method"
+              : "bufferEvent" + " called inside an event cycle of this processor");
+    }
+    if (!buffering) {
+      changedAcc = false;
+    }
     buffering = true;
+    processing = true;
     try {
       if (event instanceof EventLogControlEvent) {
         EventLogControlEvent typedEvent = (EventLogControlEvent) event;
@@ -400,23 +498,38 @@ public class RecoveryClientProcessor
         Input typedEvent = (Input) event;
         auditEvent(typedEvent);
         auditInvocation(handler, "handler", "onInput", "OnEventHandler", typedEvent);
-        handler.onInput(typedEvent);
+        changedAcc |= handler.onInput(typedEvent);
       }
     } catch (Throwable t) {
       buffering = false;
       failedCycle(t);
       throw t;
+    } finally {
+      processing = false;
     }
   }
 
   public void triggerCalculation() {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? "triggerCalculation" + " called from an @AfterFailedEvent method"
+              : "triggerCalculation" + " called inside an event cycle of this processor");
+    }
+    if (!buffering) {
+      changedAcc = false;
+    }
     buffering = false;
+    processing = true;
     try {
       String typedEvent = "No event information - buffered dispatch";
       afterEvent();
+      callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
       throw t;
+    } finally {
+      processing = false;
     }
   }
   //EVENT BUFFERING - END
@@ -444,13 +557,27 @@ public class RecoveryClientProcessor
     auditor.nodeRegistered(handler, "handler");
   }
 
-  private void beforeServiceCall(String functionDescription) {
-    functionAudit.setFunctionDescription(functionDescription);
-    auditEvent(functionAudit);
+  /**
+   * The head of an exported service call: refused inside a call of this processor (a service
+   * returns a value, so it cannot be queued) and while a failed call is closed, naming the method
+   * by its signature on one line; then a buffered batch is calculated, a call of its own, and the
+   * call starts. The call opens its audit record inside its try.
+   */
+  private void beforeServiceCall(String functionDescription, String method) {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? method + " called from an @AfterFailedEvent method"
+              : method
+                  + " called inside an event cycle of this processor"
+                  + "; queue an event from the node instead, which runs after the current one, or call the other node directly if you hold a reference to it (an ordinary Java call, which does not trigger that node's dependants)");
+    }
     if (buffering) {
       triggerCalculation();
     }
+    functionAudit.setFunctionDescription(functionDescription);
     processing = true;
+    changedAcc = false;
   }
 
   private void afterServiceCall() {
@@ -461,22 +588,23 @@ public class RecoveryClientProcessor
 
   /**
    * DataFlow.runInEventCycle: run a host's action as an event cycle, with auditEvent as its audit
-   * context. A buffered calculation runs first (it closes its own record), then the cycle opens
-   * with the caller's event and the action runs; then the cycle is closed and what the action
-   * queued is dispatched. A failed action's cycle is still closed and its queued work is not
-   * dispatched; a throw while closing or draining fails the cycle (failedCycle). The action's own
-   * exception is the one the caller sees, and a finally clears processing. auditEvent is dispatched
-   * to no node and marks nothing dirty. An auditEvent that is an Event supplies its own event time,
-   * as on the event path; any other object takes the process time. Not re-entrant. To disable the
-   * path in a generated processor, make this throw.
+   * context. A buffered calculation runs first (a call of its own), then the cycle opens with the
+   * caller's event and the action runs; then the cycle is closed and what the action queued is
+   * dispatched. A throw from the action, the close or the drain fails the cycle: it is closed once
+   * by failedCycle (failure hooks, no @AfterEvent), what it queued is discarded, and the exception
+   * reaches the caller. auditEvent is dispatched to no node and marks nothing dirty. An auditEvent
+   * that is an Event supplies its own event time, as on the event path; any other object takes the
+   * process time. Not re-entrant. To disable the path in a generated processor, make this throw.
    *
    * <p>No @Override, deliberately: generated source must also compile against a runtime that
    * predates DataFlow.runInEventCycle (1.0.16), where this is an ordinary public method a host
    * finds on the class. From the runtime that declares it, it overrides the interface default by
-   * signature. GeneratedSourceOnOldRuntimeTest compiles freshly generated source against the oldest
-   * supported runtime so this cannot silently regress.
+   * signature.
    */
   public void runInEventCycle(Object auditEvent, Runnable action) {
+    if (closing) {
+      throw new IllegalStateException("runInEventCycle called from an @AfterFailedEvent method");
+    }
     if (processing) {
       throw new IllegalStateException(
           "runInEventCycle is not re-entrant: it was called inside an event cycle");
@@ -485,19 +613,23 @@ public class RecoveryClientProcessor
       triggerCalculation();
     }
     processing = true;
+    changedAcc = true;
+    boolean hostFailed = false;
     try {
+      // an Event supplies its own event time, as on the event path: the static type selects the auditors'
+      // overload, eventReceived(Event) or eventReceived(Object)
+      if (auditEvent instanceof com.telamin.fluxtion.runtime.event.Event) {
+        auditEvent((com.telamin.fluxtion.runtime.event.Event) auditEvent);
+      } else {
+        auditEvent(auditEvent);
+      }
       try {
-        // an Event supplies its own event time, as on the event path: the static type selects the auditors'
-        // overload, eventReceived(Event) or eventReceived(Object)
-        if (auditEvent instanceof com.telamin.fluxtion.runtime.event.Event) {
-          auditEvent((com.telamin.fluxtion.runtime.event.Event) auditEvent);
-        } else {
-          auditEvent(auditEvent);
-        }
         action.run();
       } catch (Throwable t) {
-        // the action failed: the cycle is still closed, as a host's own audit bracket closes its record, and
-        // what it queued is not dispatched. A throw from the close is kept as suppressed evidence.
+        // the host's own code failed, not a node: the cycle closes as a completed one, @AfterEvent included,
+        // and what the action queued is discarded, never dispatched. A throw from the close is a node's: it
+        // fails the cycle and is kept as suppressed; the action's exception reaches the caller
+        hostFailed = true;
         callbackDispatcher.discardQueuedCallbacks();
         try {
           afterEvent();
@@ -507,19 +639,17 @@ public class RecoveryClientProcessor
           }
           failedCycle(t);
         }
-        // the close runs @AfterEvent code, which can queue work: discarded too, never dispatched later
+        // the close runs @AfterEvent code, which can queue work: discarded too
         callbackDispatcher.discardQueuedCallbacks();
         throw t;
       }
-      // #105: closing the cycle and draining what the action queued are part of the cycle, so a throw there
-      // fails it and the failing queued item is not left at the head of the queue for the next event
-      try {
-        afterEvent();
-        callbackDispatcher.dispatchQueuedCallbacks();
-      } catch (Throwable t) {
+      afterEvent();
+      callbackDispatcher.dispatchQueuedCallbacks();
+    } catch (Throwable t) {
+      if (!hostFailed) {
         failedCycle(t);
-        throw t;
       }
+      throw t;
     } finally {
       processing = false;
     }
@@ -531,29 +661,127 @@ public class RecoveryClientProcessor
   }
 
   /**
-   * The close of a cycle that failed (telaminai/fluxtion-compiler#105): framework state only, no
-   * user code. Dirty flags and fork tasks are reset so nothing of the failed cycle triggers a later
-   * one, the auditors close its record so the next cycle's record is its own, and, on a runtime
-   * that declares discardQueuedCallbacks (1.1.3+), what the cycle queued is discarded. An auditor's
-   * throw is added to the cycle's exception as suppressed.
+   * The close of a call that failed, its only close. While it runs, processing and closing are set:
+   * an event a hook raises on this processor is queued and discarded, and the other entry points
+   * refuse. The @AfterFailedEvent methods run first, dependants first, and see the dirty flags the
+   * call left; then the flags are reset, each auditor closes the record as failed, and what was
+   * queued is discarded. A throw from a hook, a trace, an auditor or the discard is added to the
+   * cause as suppressed and the next step runs.
    */
   private void failedCycle(Throwable cause) {
+    closeFailedCall(cause);
+    stopAfterFailure(cause);
+  }
 
+  private void closeFailedCall(Throwable cause) {
+    final boolean processingBefore = processing;
+    processing = true;
+    closing = true;
     try {
-      clock.processingComplete();
-      eventLogger.processingComplete();
-    } catch (Throwable t) {
-      if (t != cause) {
-        cause.addSuppressed(t);
+      changedAcc = true;
+
+      try {
+        clock.processingFailed(cause);
+      } catch (Throwable t) {
+        suppress(cause, t);
+      }
+      try {
+        eventLogger.processingFailed(cause);
+      } catch (Throwable t) {
+        suppress(cause, t);
+      }
+    } finally {
+      try {
+        callbackDispatcher.discardQueuedCallbacks();
+      } catch (Throwable d) {
+        suppress(cause, d);
+      }
+      closing = false;
+      processing = processingBefore;
+    }
+  }
+
+  /**
+   * A stop() a node asked for in the call that failed, or in an event raised before the stop's
+   * turn, still happens, just as it would without the failure: after the failed call is closed and
+   * its raised events are dropped, the queue holds the stops still waiting, in their turn, and
+   * nothing else. It is then run as any queue is: every request gets its turn, each as its own call
+   * (its audit record, its @AfterEvent), and an event a stop raises joins the queue as it would
+   * without the failure, at the back behind the stops still waiting, or at the front. All of it
+   * runs before the caller is given the original error. A throw from a stop, or from an event it
+   * raised, is closed as a failed call and added to the original error as suppressed; the stops
+   * left still run, in turn. start(), startComplete() and tearDown() are dropped.
+   */
+  private void stopAfterFailure(Throwable cause) {
+    while (stopsAsked > 0) {
+      final boolean processingBefore = processing;
+      processing = true;
+      try {
+        // the stops are alike, so the queue the failed call left, without its other work, is this many stops
+        for (int i = 0; i < stopsAsked; i++) {
+          callbackDispatcher.queueCall(this::stopQueued);
+        }
+        callbackDispatcher.dispatchQueuedCallbacks();
+      } catch (Throwable stopFailure) {
+        closeFailedCall(stopFailure);
+        suppress(cause, stopFailure);
+      } finally {
+        processing = processingBefore;
       }
     }
-    // last, so nothing the close itself queued survives it
-    callbackDispatcher.discardQueuedCallbacks();
+  }
+
+  private static void suppress(Throwable cause, Throwable t) {
+    if (t != cause) {
+      try {
+        cause.addSuppressed(t);
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  private void refuseWhileClosing(String entry) {
+    if (closing) {
+      throw new IllegalStateException(entry + " called from an @AfterFailedEvent method");
+    }
+  }
+
+  /**
+   * A lifecycle call made inside a call of this processor, by one of its nodes: it waits in turn
+   * with the events raised so far, at the back, and runs once the call is complete, its clean-up
+   * included, as a raised event does. The caller returns normally. Not while a failed call is
+   * closed: the call is refused there.
+   */
+  private boolean queuedInCycle(String entry, Runnable call) {
+    if (!processing || closing) {
+      return false;
+    }
+    callbackDispatcher.queueCall(call);
+    return true;
+  }
+
+  /**
+   * The head of a lifecycle call: refused while a failed call is closed, and inside a call of this
+   * processor, whose state it would otherwise end early (a start, startComplete, stop or tearDown
+   * is queued there instead); then a buffered batch is calculated, a call of its own, so the batch,
+   * and what it raised, runs before the lifecycle methods and is not reset by them.
+   */
+  private void beforeLifecycle(String entry) {
+    refuseWhileClosing(entry);
+    if (processing) {
+      throw new IllegalStateException(entry + " called inside an event cycle of this processor");
+    }
+    if (buffering) {
+      triggerCalculation();
+    }
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.OnBatchPause
   public void batchPause() {
+    beforeLifecycle("batchPause");
     processing = true;
+    changedAcc = true;
     try {
       auditEvent(Lifecycle.LifecycleEvent.BatchPause);
 
@@ -568,8 +796,11 @@ public class RecoveryClientProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.OnBatchEnd
   public void batchEnd() {
+    beforeLifecycle("batchEnd");
     processing = true;
+    changedAcc = true;
     try {
       auditEvent(Lifecycle.LifecycleEvent.BatchEnd);
 
@@ -581,6 +812,11 @@ public class RecoveryClientProcessor
     } finally {
       processing = false;
     }
+  }
+
+  //change report: whether a counted call of the most recent call into this processor answered true or returned nothing
+  public boolean changedOnLastRun() {
+    return changedAcc;
   }
 
   @Override

@@ -24,7 +24,7 @@
     <graph edgedefault="directed">
         <data key="fluxtion.metaVersion">1.0</data>
         <data key="fluxtion.sourceFingerprint">9814b79885d6d00ddcf3487b93592832e74656b06bfdbed1c093e9a6d9ba1b8a</data>
-        <data key="fluxtion.toolchainVersion">1.0.80</data>
+        <data key="fluxtion.toolchainVersion">1.1.0</data>
         <data key="fluxtion.nodeCount">29</data>
         <data key="fluxtion.authoredNodeCount">8</data>
         <node id="AddIntent">

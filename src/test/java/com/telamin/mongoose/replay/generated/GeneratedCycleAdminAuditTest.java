@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * A lambda admin command on a processor GENERATED for fluxtion runtime 1.1.0 (CycleAlarmProcessor, design-doc/admin-gen):
  * it runs through runInEventCycle as its own cycle, so its audit record holds its node's lines, and an event it raises
  * is queued and follows as a record of its own. The witness is the same command on AlarmProcessor, generated before
- * 1.1.0, where the invoker brackets it and the raised event runs INSIDE the command's record.
+ * 1.1.0, where the invoker brackets it; runtime 1.2.0 gives the raised event its own audit record too.
  */
 class GeneratedCycleAdminAuditTest {
 
@@ -75,10 +75,16 @@ class GeneratedCycleAdminAuditTest {
     }
 
     @Test
-    void witness_onAPre1_1_0Processor_theRaisedEventRunsInsideTheCommandsRecord() throws Exception {
+    void witness_onAPre1_1_0Processor_theRaisedEventHasItsOwnRecord() throws Exception {
         List<String> records = run(new AlarmProcessor());
         String command = records.stream().filter(r -> r.contains("refreshRequested")).findFirst().orElseThrow();
-        assertTrue(command.contains("value: 5.0"), "the bracket dispatches it at once, inside the command: " + command);
+        assertFalse(command.contains("value: 5.0"), "the raised event has a separate record: " + command);
+        assertEquals(1, command.split("eventLogRecord:", -1).length - 1, "one well-formed command record");
+        int at = records.indexOf(command);
+        assertTrue(at + 1 < records.size() && records.get(at + 1).contains("value: 5.0"),
+                "the raised reading follows as its own record: " + records);
+        assertEquals(1, records.get(at + 1).split("eventLogRecord:", -1).length - 1,
+                "one well-formed raised-event record");
     }
 
     @Test

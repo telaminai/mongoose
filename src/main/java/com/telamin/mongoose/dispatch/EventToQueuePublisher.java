@@ -1508,8 +1508,9 @@ public class EventToQueuePublisher<T> {
                 for (int i = 0; i < n; i++) {
                     c.acknowledged(ackOutSeq[i], ackOutPos[i]);
                 }
-                acknowledgedSequence = ackOutSeq[n - 1];
                 c.commit();
+                // Publish committed progress only after the source has persisted its position.
+                acknowledgedSequence = ackOutSeq[n - 1];
             } finally {
                 java.util.Arrays.fill(ackOutPos, 0, n, null);
             }
