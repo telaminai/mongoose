@@ -1,0 +1,22 @@
+# Mongoose: assistant starting points
+
+Mongoose hosts processors and connects their feeds, sinks and services. Start with the existing project's configuration and supported launch scripts.
+Use the versions in your project's POM and BOM; the live documentation may be newer than your installed release.
+Read the relevant guide and example before library source. Inspect a jar only as a last resort, one relevant class at a time.
+Do not read, print or copy credentials. Ask the owner before publishing or deploying.
+
+Fluxtion graph authoring and execution rules:
+https://telaminai.github.io/fluxtion/claude.txt
+https://telaminai.github.io/fluxtion/rules/
+Runnable examples: https://github.com/telaminai/mongoose-examples
+
+Choose only the guide relevant to the task:
+- Event source plugin: https://telaminai.github.io/mongoose/example/plugin/writing-an-event-source-plugin/
+- Service plugin: https://telaminai.github.io/mongoose/example/plugin/writing-a-service-plugin/
+- Admin command: https://telaminai.github.io/mongoose/example/how-to/how-to-write-an-admin-command/
+- Troubleshooting: https://telaminai.github.io/mongoose/reference/troubleshooting/
+- Ready-made plugins: https://telaminai.github.io/mongoose-plugins/
+
+For server configuration, inspect config/server-config.yml and the named plugin's documented fields; do not guess a Java class or YAML property.
+For svc-admin-rest, POST /admin parses a command/arguments envelope. POST /api/{action} invokes the named command without arguments. Neither forwards an arbitrary JSON request body to your handler.
+The file feed can redeliver after a crash; do not promise exactly-once application effects.
