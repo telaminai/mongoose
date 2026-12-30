@@ -1,5 +1,7 @@
 # Control audit export completeness
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 `ControlAuditSink.export(path)` writes the existing analyser-readable YAML at `path` and a version 1 sidecar at `path.manifest.yaml`. `exportText()` remains raw YAML with no manifest or added records. Records and counters are captured under the same sink lock; filesystem writes happen afterwards.
 
 The sidecar contains `format: mongoose-control-audit`, `version: 1`, `sha256` of the exact exported UTF-8 bytes, `total`, `retained`, `dropped`, `sinkFailures` and `complete`. `total` counts records added to the ring, including evictions; `total = retained + dropped`. Failed conversions/writes increment `sinkFailures` separately. `complete` is true only when both loss counters are zero. `retained` must equal the number of nonempty YAML documents in the artifact, including fallback records.

@@ -1,5 +1,7 @@
 # Physical capture open admission
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 A capture open timeout settles the control command but does not cancel blocked file I/O. Each processor group therefore admits at most eight unresolved physical opens by default. `ComposingEventProcessorAgent.setCaptureOpenLimit(int)` changes that positive limit; reducing it prevents new opens until the outstanding count falls below it. A saturated open returns an audited `FAILED` outcome without submitting I/O. Its slot remains held across timeout/cancellation and is returned only when the physical helper completes or submission is rejected. Duplicate execution by a custom helper cannot return a slot twice.
 
 The shared default opener additionally bounds execution across groups and servers to eight daemon workers and 64 queued opens. Saturation rejects submission and follows the existing failed-open outcome path. Idle workers expire after 60 seconds. Existing `CaptureIo` injection remains available for deployments requiring a different I/O execution policy; the group limit still applies. Cancelled timeout tasks are removed immediately from the shared timer queue.

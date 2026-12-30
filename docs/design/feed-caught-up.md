@@ -1,5 +1,7 @@
 # Feed caught-up signal
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 Status: implemented and committed on `feature/feed-caught-up` (based on `main` at `902c3b6`, release `v1.1.2`), not
 yet merged.
 Scope: the Mongoose dispatch layer (`EventToQueuePublisher`, `EventFlowManager`, `EventQueueToEventProcessorAgent`),

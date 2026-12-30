@@ -1,5 +1,7 @@
 # Feed delivery guarantees: commit after processing, PAUSE, honest status
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 Status: implemented and committed on `feature/feed-caught-up` (not yet merged), on top of the feed caught-up work
 ([feed-caught-up.md](feed-caught-up.md)), including the fixes of the second and third reviews and of the independent
 review of 9567d6d (R1 to R6, section 11). Scope: `EventToQueuePublisher`, `EventFlowManager`, `FileEventSource`, the overload policy

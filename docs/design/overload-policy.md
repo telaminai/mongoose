@@ -1,5 +1,7 @@
 # Overload and loss policy for the data path
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 Issue: [telaminai/mongoose#79](https://github.com/telaminai/mongoose/issues/79) (split from #77).
 Status: milestones 1, 2 and 3 implemented on `feature/79-overload-policy`; milestone 4 (client configuration guide) proposed.
 Scope: the Mongoose dispatch layer (`EventToQueuePublisher`, `EventFlowManager`) and feed configuration. No change

@@ -1,5 +1,7 @@
 # Failure handling: ownership, containment, recovery and evidence
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 Design for [issue #77](https://github.com/telaminai/mongoose/issues/77). It turns the failure catalogue from PR #76's
 reviews into one model, so that later changes are checked against stated rules instead of rediscovered by review.
 

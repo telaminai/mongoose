@@ -1,5 +1,7 @@
 # Capture resource identity
 
+> Documentation context: Mongoose 1.4.0; editorial review 30 December 2026. This design retains its stated implemented, proposed and deferred scope; the date is not a claim that every proposal shipped.
+
 Server-managed Chronicle capture is scoped to an immutable `AuditCaptureIdentity`
 (group, processor name, registration generation). The server attaches each
 registration with the listener configured on that instance. Group effects open
