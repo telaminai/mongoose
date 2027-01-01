@@ -4,8 +4,10 @@ See [Mongoose 1.4.0](release-notes-1.4.0.md) for the Fluxtion upgrade, audit bou
 
 ## File feeds added to a running server
 
-`EARLIEST` and `ONCE_EARLIEST` wait when no subscriber is installed, or a subscribed
-consumer is fenced or dead, instead of reading and losing the existing lines. Waiting
+`EARLIEST` and `ONCE_EARLIEST` wait when no live subscriber remains (none installed, or all
+are fenced or dead), instead of reading and losing the existing lines. A healthy subscriber continues
+to receive events even when another subscriber is quarantined; existing queue-loss
+and status accounting for that peer is unchanged. Waiting
 is nonblocking and does not add a replay backlog. A line read just as a subscriber
 leaves is kept for retry. Explicit startup caching keeps its existing memory cost;
 its replay cursor now also waits for a recipient.

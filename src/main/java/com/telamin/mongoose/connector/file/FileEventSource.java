@@ -295,7 +295,7 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
             return 0;
         }
         if (publishToQueue) {
-            // Do not advance an unpositioned file while its live recipients are absent or unavailable.
+            // Do not advance an unpositioned file while no live recipient is available.
             // offer() checks again under the publisher lock and retains a line if admission changed meanwhile.
             if (!output.readyToRead()) return 0;
             // finish a paused cache replay (or a waiting status) before reading on

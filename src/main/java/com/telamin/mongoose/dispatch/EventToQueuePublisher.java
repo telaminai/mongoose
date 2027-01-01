@@ -372,7 +372,7 @@ public class EventToQueuePublisher<T> {
     /** Under the publish lock. A resumed admission clears only the pause it owns. */
     private boolean readConsumersReady() {
         if (!requireReadConsumers) return true;
-        if (consumersUnavailable() != null) {
+        if (noLiveConsumers()) {
             readAdmissionPaused = true;
             return pause();
         }
@@ -386,7 +386,7 @@ public class EventToQueuePublisher<T> {
     /** A waiting file has not established delivery; this is not a dropped/refused item. */
     public boolean admissionPending() {
         synchronized (publishLock) {
-            return requireReadConsumers && consumersUnavailable() != null;
+            return requireReadConsumers && noLiveConsumers();
         }
     }
 
@@ -1276,9 +1276,10 @@ public class EventToQueuePublisher<T> {
      * returned; the source keeps the item and its read position and offers it again on a later duty cycle
      * (docs/design/feed-delivery.md). Never waits, so it is safe on an agent thread. Before {@link #startComplete()} the
      * item is cached (positioned, and reserved from nesting: {@link #cache(Object, Object)}). A DROP_AFTER_SPIN queue
-     * still drops after its spin bound. A queue whose group is fenced or dead does not hold back a publish without a
-     * position unless its re-readable file source requires live consumers; a positioned one pauses while any consumer
-     * is fenced or dead, or none is live. With a committer, the
+     * still drops after its spin bound. An unpositioned file source waits only when no live consumer remains:
+     * a healthy subscriber continues despite a fenced peer. A positioned source pauses while any consumer
+     * is fenced or dead, or none is live. Other unpositioned sources keep their existing admission behaviour.
+     * With a committer, the
      * position is acknowledged once the item is processed, and the source pauses while
      * {@link #maxPendingAcknowledgements} items await acknowledgement.
      *
@@ -1297,8 +1298,7 @@ public class EventToQueuePublisher<T> {
                 return false;
             }
             boolean tracked = committer != null && position != null;
-            if (startComplete && !readConsumersReady()) return false;
-            if (tracked && startComplete && consumersUnavailable() != null) {
+            if (tracked && startComplete && anyConsumerUnavailable() != null) {
                 // a positioned feed with no live consumer, or one fenced or dead, holds its position: reading on would
                 // either commit what nobody processed or grow the window without bound (review F1, F2)
                 return pause();
@@ -1330,7 +1330,7 @@ public class EventToQueuePublisher<T> {
             }
             // Replaying the cache and draining deferred operations may have removed the last reader.
             if (!readConsumersReady()) return false;
-            if (tracked && (pendingAcks.full() || consumersUnavailable() != null)) {
+            if (tracked && (pendingAcks.full() || anyConsumerUnavailable() != null)) {
                 return pause();
             }
             paused = false;
@@ -1350,11 +1350,20 @@ public class EventToQueuePublisher<T> {
         }
     }
 
+    /** Unpositioned file admission: a healthy recipient may continue despite a fenced peer. Under the lock. */
+    private boolean noLiveConsumers() {
+        for (NamedQueue q : targetQueues) {
+            QueueDrops binding = queueDrops.get(q);
+            if (binding == null || !binding.unavailable.getAsBoolean()) return false;
+        }
+        return true;
+    }
+
     /**
      * Why a positioned feed cannot deliver now, or null: no live consumer (the last subscriber was removed, or none has
      * subscribed), or a consumer fenced (quarantine in progress) or dead. Under the publish lock.
      */
-    private String consumersUnavailable() {
+    private String anyConsumerUnavailable() {
         if (targetQueues.isEmpty()) {
             return "no live consumer";
         }
@@ -1373,11 +1382,11 @@ public class EventToQueuePublisher<T> {
      */
     public String stallReason() {
         synchronized (publishLock) {
-            String unavailable = consumersUnavailable();
-            if (requireReadConsumers && unavailable != null) {
-                return unavailable + ": file reading waits for delivery admission";
+            if (requireReadConsumers && noLiveConsumers()) {
+                return "no live consumer: file reading waits for delivery admission";
             }
             if (committer == null) return null;
+            String unavailable = anyConsumerUnavailable();
             if (unavailable != null) {
                 int pending = pendingAcks.size();
                 return unavailable + ": the source holds its position" + (pending > 0 ? " (" + pending
@@ -2355,7 +2364,7 @@ public class EventToQueuePublisher<T> {
                     return false;
                 }
                 if ((flush != CacheFlush.ALL || position != null) && (withoutRoom(pausing, 0, true) != null
-                        || committer != null && consumersUnavailable() != null)) {
+                        || committer != null && anyConsumerUnavailable() != null)) {
                     cacheReadPointer = i;
                     return false;
                 }
