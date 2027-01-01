@@ -34,9 +34,17 @@ public class ScheduledTriggerNode extends AbstractCallbackNode<Object> {
         this.schedulerService = scheduler;
     }
 
+    /**
+     * Schedule a callback using the registered Mongoose scheduler.
+     * @throws IllegalStateException if no matching scheduler has been registered;
+     *         a refused request is not retained for later registration
+     */
     public void triggerAfterDelay(long millis) {
-        if (schedulerService != null) {
-            schedulerService.scheduleAfterDelay(millis, this::fireNewEventCycle);
+        if (schedulerService == null) {
+            throw new IllegalStateException("Cannot schedule trigger: no SchedulerService registered ("
+                    + SchedulerService.class.getName()
+                    + "). Register the matching scheduler service under the default service name before calling triggerAfterDelay.");
         }
+        schedulerService.scheduleAfterDelay(millis, this::fireNewEventCycle);
     }
 }
