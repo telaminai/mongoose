@@ -635,7 +635,9 @@ eventFeeds:
   instead would misreport a recoverable stall as a loss.
 
 - `admissionPending` (omitted from JSON when false, preserving existing successful reports): EARLIEST/ONCE_EARLIEST file reading is waiting for recipients (none installed, or all consumers
-  fenced/dead). During this wait `settled` and `lossless` are false, without increasing loss counters.
+  fenced/dead) while unread input, a retry line or cached replay remains. A completed once-read feed
+  or a tail at known EOF is not pending merely because its consumers left; growth is observed on the next
+  source poll without consuming bytes. During this wait `settled` and `lossless` are false, without increasing loss counters.
   This is a lack of established delivery, not a claim of irreversible loss. The positioned COMMITED stall above
   is unchanged. Startup caching can still capture before subscription; replay waits for a recipient. A second
   subscriber receives events from its installation point, not events already delivered to the first, even in

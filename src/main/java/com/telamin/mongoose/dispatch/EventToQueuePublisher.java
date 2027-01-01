@@ -353,20 +353,38 @@ public class EventToQueuePublisher<T> {
     private boolean requireReadConsumers;
     @Getter(lombok.AccessLevel.NONE)
     private boolean readAdmissionPaused;
+    @Getter(lombok.AccessLevel.NONE)
+    private boolean readWorkPending;
 
     public void requireReadConsumers(boolean required) {
         synchronized (publishLock) {
             if (readAdmissionPaused) paused = false;
             readAdmissionPaused = false;
             requireReadConsumers = required;
+            readWorkPending = required;
         }
     }
 
-    /** Nonblocking source admission check. Cache capture before start is deliberately unaffected. */
-    public boolean readyToRead() {
+    /**
+     * Nonblocking admission for the source's observed unread input. A known EOF needs no recipient; any cached
+     * replay still does. The source supplies this observation on its own thread, never from a status query.
+     */
+    public boolean readyToRead(boolean sourceHasInput) {
         synchronized (publishLock) {
+            readWorkPending = sourceHasInput;
+            if (!sourceHasInput && cacheReadPointer >= eventLog.size()) {
+                if (readAdmissionPaused) {
+                    readAdmissionPaused = false;
+                    paused = false;
+                }
+                return true;
+            }
             return readConsumersReady();
         }
+    }
+
+    private boolean hasReadWork() {
+        return readWorkPending || cacheReadPointer < eventLog.size();
     }
 
     /** Under the publish lock. A resumed admission clears only the pause it owns. */
@@ -386,7 +404,7 @@ public class EventToQueuePublisher<T> {
     /** A waiting file has not established delivery; this is not a dropped/refused item. */
     public boolean admissionPending() {
         synchronized (publishLock) {
-            return requireReadConsumers && noLiveConsumers();
+            return requireReadConsumers && hasReadWork() && noLiveConsumers();
         }
     }
 
@@ -1329,6 +1347,7 @@ public class EventToQueuePublisher<T> {
                 return pause();
             }
             // Replaying the cache and draining deferred operations may have removed the last reader.
+            if (requireReadConsumers) readWorkPending = true; // this offer is actual work, even after an EOF observation
             if (!readConsumersReady()) return false;
             if (tracked && (pendingAcks.full() || anyConsumerUnavailable() != null)) {
                 return pause();
@@ -1376,13 +1395,14 @@ public class EventToQueuePublisher<T> {
     }
 
     /**
-     * Why this positioned feed is stalled, holding its position, or null (docs/design/feed-delivery.md section 7): no
-     * live consumer, a consumer fenced or dead, or a removed consumer that left unprocessed items the pointer may not
-     * pass in this run. Always null for a feed that tracks no positions.
+     * Why this feed cannot finish its current work, or null. A guarded unpositioned file with unread input, a
+     * retained line or cached replay waits when no live recipient remains. A known EOF or completed once-read feed
+     * needs no new recipient. A positioned feed holds its position for a missing, fenced or dead consumer, or a
+     * removed consumer whose unprocessed items the pointer may not pass (docs/design/feed-delivery.md section 7).
      */
     public String stallReason() {
         synchronized (publishLock) {
-            if (requireReadConsumers && noLiveConsumers()) {
+            if (requireReadConsumers && hasReadWork() && noLiveConsumers()) {
                 return "no live consumer: file reading waits for delivery admission";
             }
             if (committer == null) return null;
