@@ -80,6 +80,7 @@ usage to Google Analytics by default; Mongoose leaves its analytics jar off the 
 - [Control-plane contracts](docs/reference/control-plane-contracts.md): what adding and stopping processors,
   services, shutdown, audit capture and replay guarantee, and how each fails
 - [Glossary](docs/reference/glossary.md)
+- [Release notes for Mongoose 1.4.1](docs/release/release-notes-1.4.1.md)
 - [Release notes for unreleased changes](docs/release/release-notes-unreleased.md)
 
 ## License
