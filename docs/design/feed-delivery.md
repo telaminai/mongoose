@@ -620,7 +620,7 @@ eventFeeds:
 - `dropped`, `refused`, `downgraded`: the publisher's cumulative counters (queue copies dropped; BLOCK publishes
   refused; publishes that could neither wait nor pause). `completionFailures`: delivery-complete callbacks a reader
   skipped after its retry policy gave up (section 5b), whose items were acknowledged without them. `lossless` per feed
-  = `dropped == 0 && refused == 0 && completionFailures == 0`; top-level = every feed in the report lossless.
+  = `!admissionPending && dropped == 0 && refused == 0 && completionFailures == 0`; top-level = every feed in the report lossless.
   `downgraded` alone is not a loss (any loss it caused is in `dropped`).
 - `policy` (the feed's effective default), `paused` (now), `pauses` (episodes), `acknowledged` (highest sequence
   committed by the source's committer; 0 for a source that tracks no positions), `pendingAcks` (the window).
@@ -628,11 +628,20 @@ eventFeeds:
 - `consumers` (subscriber bindings that can consume now) and `stalled` (review F2): for a positioned feed, why it
   holds its position and cannot complete: `no live consumer` (the last subscriber removed, e.g. its only processor
   quarantined), `consumer <queue> fenced or dead`, or `a removed consumer left unprocessed items` (any removed
-  consumer, whether or not others remain; section 3); null otherwise and always null for a feed without positions. **A stalled feed is not `settled`** (per feed and top level). It stays
+  consumer, whether or not others remain; section 3); null otherwise, except for unpositioned file-read admission described below. **A stalled feed is not `settled`** (per feed and top level). It stays
   `lossless`: nothing is lost, the pointer still holds every unprocessed item and a restart re-delivers them. So a
   launcher waiting for `settled` does not declare a run complete whose consumer is gone; it times out with the reason
   in `stalled`, which is the truth (the run cannot complete without an operator or a restart). Making `lossless` false
   instead would misreport a recoverable stall as a loss.
+
+- `admissionPending` (omitted from JSON when false, preserving existing successful reports): EARLIEST/ONCE_EARLIEST file reading is waiting for recipients (none installed, or all consumers
+  fenced/dead) while unread input, a retry line or cached replay remains. A completed once-read feed
+  or a tail at known EOF is not pending merely because its consumers left; growth is observed on the next
+  source poll without consuming bytes. During this wait `settled` and `lossless` are false, without increasing loss counters.
+  This is a lack of established delivery, not a claim of irreversible loss. The positioned COMMITED stall above
+  is unchanged. Startup caching can still capture before subscription; replay waits for a recipient. A second
+  subscriber receives events from its installation point, not events already delivered to the first, even in
+  one loader call. No atomic registration barrier or new replay store is implied.
 
 - `unterminated` (review 2, finding 9): bytes after the last line terminator that a bounded source ended without
   publishing: a once-read file (`ONCE_EARLIEST`) whose last line has no newline. Such a feed is still `settled`

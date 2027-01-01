@@ -143,6 +143,7 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
         once = !tail;
         commitRead = readStrategy == ReadStrategy.COMMITED;
         latestRead = readStrategy == ReadStrategy.LATEST | readStrategy == ReadStrategy.ONCE_LATEST;
+        if (output != null) output.requireReadConsumers(!commitRead && !latestRead);
         if (infoEnabled) {
             log.log(Level.INFO, "tail:" + tail + " once:" + once + ", commitRead:" + commitRead + " latestRead:" + latestRead + " readStrategy:" + readStrategy);
         }
@@ -301,14 +302,28 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
         }
         if (!tail) {
             // a once strategy has read the file: nothing more will ever be published
-            if (publishToQueue) report(FeedState.END_OF_STREAM, null);
+            if (publishToQueue) {
+                output.readyToRead(false);
+                report(FeedState.END_OF_STREAM, null);
+            }
             return 0;
         }
         try {
             if (connectReader() == null) {
                 // nothing to read yet: everything available (nothing) is delivered; BEHIND once the file appears
-                if (publishToQueue) report(FeedState.CAUGHT_UP, "file not found: " + filename);
+                if (publishToQueue) {
+                    output.readyToRead(false);
+                    report(FeedState.CAUGHT_UP, "file not found: " + filename);
+                }
                 return 0;
+            }
+            // Only guarded files without live recipients need an extra observation. Ordinary reading keeps its
+            // existing EOF check below. Final publication rechecks recipients if one leaves after this decision.
+            // A retained line remains work even if the stream itself is already at EOF.
+            if (publishToQueue && output.needsReadAdmissionObservation()) {
+                boolean inputPending = pendingLine != null || stream.available() > 0;
+                if (inputPending) report(FeedState.BEHIND, null);
+                if (!output.readyToRead(inputPending)) return 0;
             }
             if (fineEnabled) {
                 log.log(Level.FINE, "doWork FileEventFeed");
@@ -386,6 +401,7 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
                 tail = false;
             }
             if (publishToQueue) {
+                output.readyToRead(false);
                 if (!tail) {
                     // counted, so a host can tell machine-readably that the file ended without a line terminator
                     output.setUnterminatedBytes(offset);

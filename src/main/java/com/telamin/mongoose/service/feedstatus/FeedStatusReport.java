@@ -20,7 +20,8 @@ import java.util.List;
  * <p>
  * {@code lossless} (docs/design/feed-delivery.md, section 7) is true when no feed in the report has dropped an item for
  * any subscriber queue, refused a publish, or acknowledged an item whose delivery-complete callback was given up on
- * ({@code completionFailures}, section 5b). {@code settled} says the run is complete, {@code lossless} whether it is
+ * ({@code completionFailures}, section 5b), and no unpositioned file is waiting for admission to live recipients.
+ * {@code settled} says the run is complete, {@code lossless} whether it is
  * whole: a launcher stops on {@code settled} and fails the run when {@code lossless} is false.
  *
  * @param settled       every reporting feed caught up (or ended) and drained
@@ -81,7 +82,8 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
 
         /**
          * Caught up (or ended), drained, and not stalled: a positioned feed whose consumers are gone, fenced or dead
-         * holds its position and cannot complete (docs/design/feed-delivery.md section 7). Says nothing about losses:
+         * holds its position and cannot complete. A guarded unpositioned file also waits while unread work has no
+         * live recipient; a completed once-read feed or known EOF is not stalled by absence alone. Says nothing about losses:
          * see {@link #lossless()}.
          */
         public boolean settled() {
@@ -90,7 +92,8 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
 
         /**
          * No item of this feed was dropped for any subscriber queue, no publish was refused, and no item's
-         * delivery-complete callback was given up on.
+         * delivery-complete callback was given up on, and no file-read admission is pending. A false result caused
+         * only by admissionPending means delivery is not yet established, not that an item was lost.
          */
         public boolean lossless() {
             return delivery.lossless();
@@ -105,14 +108,15 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
      * @param refused      BLOCK_WITH_DEADLINE publishes refused at the deadline or at shutdown
      * @param downgraded   publishes that met a full never-drop queue on a path that could neither wait nor pause, and so
      *                     used the drop policy (any loss is also in {@code dropped})
-     * @param paused       the source is paused now: a never-drop queue is full and the source holds its position
+     * @param paused       the source is paused now: a never-drop queue is full, or unread file work awaits a live recipient
      * @param pauses       how many times the source has paused (episodes)
      * @param acknowledged the highest sequence number acknowledged to the source's committer; 0 for a source that does
      *                     not track positions
      * @param pendingAcks  positioned items published and not yet acknowledged
      * @param consumers    subscriber queues of the feed that can consume now (not fenced, not dead)
-     * @param stalled      why a positioned feed holds its position and cannot complete (no live consumer, a consumer
-     *                     fenced or dead, a removed consumer's unprocessed items), or null
+     * @param stalled      why a positioned feed holds its position (no live consumer, a consumer fenced or dead, or a
+     *                     removed consumer's unprocessed items), or an unpositioned file awaits delivery admission; null
+     *                     when neither condition holds
      * @param unterminated bytes after the last line terminator that a bounded source ended without publishing (a
      *                     once-read file whose last line has no newline): not an item, so neither a loss nor a hold;
      *                     0 for every other source (docs/design/feed-delivery.md section 7)
@@ -120,11 +124,22 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
      *                     reader's retry policy gave up: their items were acknowledged although the callback (typically
      *                     a durable save) never succeeded, so each is a loss (docs/design/feed-delivery.md section 5b).
      *                     A callback that failed and then succeeded on retry is not counted
+     * @param admissionPending an unpositioned file has unread input, a retained line or cached replay waiting for live
+     *                         recipients; a known EOF or completed once-read feed needs no new recipient. Delivery is not yet established,
+     *                         without counting the wait as a dropped or refused item
      */
     public record Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
                            long acknowledged, int pendingAcks, int consumers, String stalled, long unterminated,
-                           long completionFailures) {
+                           long completionFailures, boolean admissionPending) {
         public static final Delivery NONE = new Delivery("DROP_AFTER_SPIN", 0, 0, 0, false, 0, 0, 0, 0, null, 0, 0);
+
+        /** Compatibility constructor: ordinary sources do not require file-read admission. */
+        public Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
+                        long acknowledged, int pendingAcks, int consumers, String stalled, long unterminated,
+                        long completionFailures) {
+            this(policy, dropped, refused, downgraded, paused, pauses, acknowledged, pendingAcks, consumers, stalled,
+                    unterminated, completionFailures, false);
+        }
 
         /** As before {@code completionFailures} was reported: 0. */
         public Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
@@ -139,9 +154,9 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
             this(policy, dropped, refused, downgraded, paused, pauses, acknowledged, pendingAcks, consumers, stalled, 0, 0);
         }
 
-        /** Nothing dropped or refused, and no delivery completion given up on. */
+        /** Nothing dropped/refused or given up on, and no file-read admission is pending. */
         public boolean lossless() {
-            return dropped == 0 && refused == 0 && completionFailures == 0;
+            return !admissionPending && dropped == 0 && refused == 0 && completionFailures == 0;
         }
     }
 
@@ -195,6 +210,7 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
             else quote(b, d.stalled());
             b.append(",\"unterminated\":").append(d.unterminated());
             b.append(",\"completionFailures\":").append(d.completionFailures());
+            if (d.admissionPending()) b.append(",\"admissionPending\":true");
             b.append(",\"subscribers\":[");
             for (int j = 0; j < f.subscribers().size(); j++) {
                 Subscriber s = f.subscribers().get(j);
