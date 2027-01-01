@@ -317,9 +317,10 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
                 }
                 return 0;
             }
-            // Observe available bytes without consuming them. At a known EOF, absence of subscribers does not
-            // undo completed work. A retained line remains work even if the stream itself is already at EOF.
-            if (publishToQueue) {
+            // Only guarded files without live recipients need an extra observation. Ordinary reading keeps its
+            // existing EOF check below. Final publication rechecks recipients if one leaves after this decision.
+            // A retained line remains work even if the stream itself is already at EOF.
+            if (publishToQueue && output.needsReadAdmissionObservation()) {
                 boolean inputPending = pendingLine != null || stream.available() > 0;
                 if (inputPending) report(FeedState.BEHIND, null);
                 if (!output.readyToRead(inputPending)) return 0;

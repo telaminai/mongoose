@@ -52,6 +52,7 @@ class FileEventSourceCompletionAdmissionTest {
             var status=s.flows.feedStatus(List.of("file"));assertEquals(com.telamin.mongoose.service.feedstatus.FeedState.BEHIND,status.feed("file").state());assertFalse(status.settled(),status.toJson());assertFalse(status.lossless(),status.toJson());
             assertEquals(2,s.publisher.getSequenceNumber());
             var q=new OneToOneConcurrentArrayQueue<Object>(64);s.publisher.addTargetQueue(q,TARGET);s.source.doWork();assertEquals(List.of("C"),FileEventSourceAdmissionEdgesTest.drain(q));complete(s);
+            s.publisher.removeTargetQueueByName(TARGET);complete(s);assertEquals(0,s.source.doWork());complete(s);
         }finally{s.source.stop();}
     }
     @Test void lastLineKeptForRetryIsStillPendingEvenWhenTheStreamIsAtEof()throws Exception{

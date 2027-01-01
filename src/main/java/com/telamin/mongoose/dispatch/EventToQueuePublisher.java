@@ -365,6 +365,13 @@ public class EventToQueuePublisher<T> {
         }
     }
 
+    /** Only a guarded source without live recipients needs an extra EOF observation for admission. */
+    public boolean needsReadAdmissionObservation() {
+        synchronized (publishLock) {
+            return requireReadConsumers && noLiveConsumers();
+        }
+    }
+
     /**
      * Nonblocking admission for the source's observed unread input. A known EOF needs no recipient; any cached
      * replay still does. The source supplies this observation on its own thread, never from a status query.
