@@ -143,6 +143,7 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
         once = !tail;
         commitRead = readStrategy == ReadStrategy.COMMITED;
         latestRead = readStrategy == ReadStrategy.LATEST | readStrategy == ReadStrategy.ONCE_LATEST;
+        if (output != null) output.requireReadConsumers(!commitRead && !latestRead);
         if (infoEnabled) {
             log.log(Level.INFO, "tail:" + tail + " once:" + once + ", commitRead:" + commitRead + " latestRead:" + latestRead + " readStrategy:" + readStrategy);
         }
@@ -294,6 +295,9 @@ public class FileEventSource extends AbstractAgentHostedEventSourceService<Strin
             return 0;
         }
         if (publishToQueue) {
+            // Do not advance an unpositioned file while its live recipients are absent or unavailable.
+            // offer() checks again under the publisher lock and retains a line if admission changed meanwhile.
+            if (!output.readyToRead()) return 0;
             // finish a paused cache replay (or a waiting status) before reading on
             if (!output.flushPaused()) {
                 return 0;

@@ -347,6 +347,49 @@ public class EventToQueuePublisher<T> {
     /** True while a {@link #tryPublish} is in progress: a nested one (mapper, codec, toString) is told to retry. */
     @Getter(lombok.AccessLevel.NONE)
     private boolean tryPublishing;
+
+    /** Re-readable, unpositioned file feeds hold input until their live recipients can accept it. */
+    @Getter(lombok.AccessLevel.NONE)
+    private boolean requireReadConsumers;
+    @Getter(lombok.AccessLevel.NONE)
+    private boolean readAdmissionPaused;
+
+    public void requireReadConsumers(boolean required) {
+        synchronized (publishLock) {
+            if (readAdmissionPaused) paused = false;
+            readAdmissionPaused = false;
+            requireReadConsumers = required;
+        }
+    }
+
+    /** Nonblocking source admission check. Cache capture before start is deliberately unaffected. */
+    public boolean readyToRead() {
+        synchronized (publishLock) {
+            return readConsumersReady();
+        }
+    }
+
+    /** Under the publish lock. A resumed admission clears only the pause it owns. */
+    private boolean readConsumersReady() {
+        if (!requireReadConsumers) return true;
+        if (consumersUnavailable() != null) {
+            readAdmissionPaused = true;
+            return pause();
+        }
+        if (readAdmissionPaused) {
+            readAdmissionPaused = false;
+            paused = false;
+        }
+        return true;
+    }
+
+    /** A waiting file has not established delivery; this is not a dropped/refused item. */
+    public boolean admissionPending() {
+        synchronized (publishLock) {
+            return requireReadConsumers && consumersUnavailable() != null;
+        }
+    }
+
     /**
      * The source's epoch (docs/design/feed-delivery.md 5a): identifies the source position space. Stamped on every
      * positioned item and exposed with its position, so an application never treats a position of a reset or replaced
@@ -1234,7 +1277,8 @@ public class EventToQueuePublisher<T> {
      * (docs/design/feed-delivery.md). Never waits, so it is safe on an agent thread. Before {@link #startComplete()} the
      * item is cached (positioned, and reserved from nesting: {@link #cache(Object, Object)}). A DROP_AFTER_SPIN queue
      * still drops after its spin bound. A queue whose group is fenced or dead does not hold back a publish without a
-     * position; a positioned one pauses while any consumer is fenced or dead, or none is live. With a committer, the
+     * position unless its re-readable file source requires live consumers; a positioned one pauses while any consumer
+     * is fenced or dead, or none is live. With a committer, the
      * position is acknowledged once the item is processed, and the source pauses while
      * {@link #maxPendingAcknowledgements} items await acknowledgement.
      *
@@ -1253,6 +1297,7 @@ public class EventToQueuePublisher<T> {
                 return false;
             }
             boolean tracked = committer != null && position != null;
+            if (startComplete && !readConsumersReady()) return false;
             if (tracked && startComplete && consumersUnavailable() != null) {
                 // a positioned feed with no live consumer, or one fenced or dead, holds its position: reading on would
                 // either commit what nobody processed or grow the window without bound (review F1, F2)
@@ -1284,6 +1329,7 @@ public class EventToQueuePublisher<T> {
                 return pause();
             }
             // Replaying the cache and draining deferred operations may have removed the last reader.
+            if (!readConsumersReady()) return false;
             if (tracked && (pendingAcks.full() || consumersUnavailable() != null)) {
                 return pause();
             }
@@ -1327,8 +1373,11 @@ public class EventToQueuePublisher<T> {
      */
     public String stallReason() {
         synchronized (publishLock) {
-            if (committer == null) return null;
             String unavailable = consumersUnavailable();
+            if (requireReadConsumers && unavailable != null) {
+                return unavailable + ": file reading waits for delivery admission";
+            }
+            if (committer == null) return null;
             if (unavailable != null) {
                 int pending = pendingAcks.size();
                 return unavailable + ": the source holds its position" + (pending > 0 ? " (" + pending
@@ -2301,6 +2350,10 @@ public class EventToQueuePublisher<T> {
             //send updates
             for (int i = cacheReadPointer, eventLogSize = eventLog.size(); i < eventLogSize; i++) {
                 Object position = i < eventLogPositions.size() ? eventLogPositions.get(i) : null;
+                if (!readConsumersReady()) {
+                    cacheReadPointer = i;
+                    return false;
+                }
                 if ((flush != CacheFlush.ALL || position != null) && (withoutRoom(pausing, 0, true) != null
                         || committer != null && consumersUnavailable() != null)) {
                     cacheReadPointer = i;

@@ -20,7 +20,8 @@ import java.util.List;
  * <p>
  * {@code lossless} (docs/design/feed-delivery.md, section 7) is true when no feed in the report has dropped an item for
  * any subscriber queue, refused a publish, or acknowledged an item whose delivery-complete callback was given up on
- * ({@code completionFailures}, section 5b). {@code settled} says the run is complete, {@code lossless} whether it is
+ * ({@code completionFailures}, section 5b), and no unpositioned file is waiting for admission to live recipients.
+ * {@code settled} says the run is complete, {@code lossless} whether it is
  * whole: a launcher stops on {@code settled} and fails the run when {@code lossless} is false.
  *
  * @param settled       every reporting feed caught up (or ended) and drained
@@ -120,11 +121,21 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
      *                     reader's retry policy gave up: their items were acknowledged although the callback (typically
      *                     a durable save) never succeeded, so each is a loss (docs/design/feed-delivery.md section 5b).
      *                     A callback that failed and then succeeded on retry is not counted
+     * @param admissionPending an unpositioned file feed is waiting for live recipients; delivery is not yet established,
+     *                         without counting the wait as a dropped or refused item
      */
     public record Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
                            long acknowledged, int pendingAcks, int consumers, String stalled, long unterminated,
-                           long completionFailures) {
+                           long completionFailures, boolean admissionPending) {
         public static final Delivery NONE = new Delivery("DROP_AFTER_SPIN", 0, 0, 0, false, 0, 0, 0, 0, null, 0, 0);
+
+        /** Compatibility constructor: ordinary sources do not require file-read admission. */
+        public Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
+                        long acknowledged, int pendingAcks, int consumers, String stalled, long unterminated,
+                        long completionFailures) {
+            this(policy, dropped, refused, downgraded, paused, pauses, acknowledged, pendingAcks, consumers, stalled,
+                    unterminated, completionFailures, false);
+        }
 
         /** As before {@code completionFailures} was reported: 0. */
         public Delivery(String policy, long dropped, long refused, long downgraded, boolean paused, long pauses,
@@ -139,9 +150,9 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
             this(policy, dropped, refused, downgraded, paused, pauses, acknowledged, pendingAcks, consumers, stalled, 0, 0);
         }
 
-        /** Nothing dropped or refused, and no delivery completion given up on. */
+        /** Nothing dropped/refused or given up on, and no file-read admission is pending. */
         public boolean lossless() {
-            return dropped == 0 && refused == 0 && completionFailures == 0;
+            return !admissionPending && dropped == 0 && refused == 0 && completionFailures == 0;
         }
     }
 
@@ -195,6 +206,7 @@ public record FeedStatusReport(boolean settled, boolean lossless, List<String> f
             else quote(b, d.stalled());
             b.append(",\"unterminated\":").append(d.unterminated());
             b.append(",\"completionFailures\":").append(d.completionFailures());
+            if (d.admissionPending()) b.append(",\"admissionPending\":true");
             b.append(",\"subscribers\":[");
             for (int j = 0; j < f.subscribers().size(); j++) {
                 Subscriber s = f.subscribers().get(j);
