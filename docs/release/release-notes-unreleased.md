@@ -15,3 +15,11 @@ different scheduler type, use a non-default service name, or intentionally relie
 on the no-op must correct their wiring/order. A later valid registration permits
 new scheduling requests; failed requests are never queued or replayed. Existing
 callback timing and processor-owned timer cancellation are unchanged.
+
+If the request is made inside a handler and the application does not catch the
+exception, the normal processor failure path applies: the rest of that event is
+skipped, queued events are discarded, and existing state changes or outputs are
+not undone. Mongoose then applies its configured processor failure policy. This
+is not a promise that the hosting group stops or continues in every configuration.
+Register the matching scheduler first if the application previously scheduled
+before registration.
